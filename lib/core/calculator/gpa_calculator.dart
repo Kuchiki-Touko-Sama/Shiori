@@ -3,9 +3,15 @@ import 'package:shiori/data/models/grade.dart';
 
 /// GPA 换算算法模式。
 enum GpaAlgorithm {
-  /// 河北大学 4.0 制：
-  /// - 60 分对应 1.0；85 分对应 3.5；90 分及以上对应 4.0
-  /// - 算式：score >= 60 ? min(4.0, (score - 60) / 10.0 + 1.0) : 0.0
+  /// 河北大学 5.0 制（教务系统官方分段换算）：
+  /// - < 60: 0.0
+  /// - 60 ~ 64: 1.0 + (score - 60) * 0.2（60 -> 1.0，64 -> 1.8）
+  /// - 65 ~ 94: 2.0 + (score - 65) * 0.1（65 -> 2.0，79 -> 3.4，94 -> 4.9）
+  /// - 95 ~ 100: 5.0
+  hbu5('河北大学 5.0 制'),
+
+  /// 河北大学 4.0 制（线性 60->1.0, 90+->4.0 换算参考）：
+  /// - score >= 60 ? min(4.0, (score - 60) / 10.0 + 1.0) : 0.0
   hbu4('河北大学 4.0 制'),
 
   /// 标准 4.0 制（分段阶梯）：
@@ -61,7 +67,7 @@ class GpaCalculator {
   /// 计算给定成绩列表的 GPA 与学分汇总
   static GpaSummary calculate({
     required List<GradeItem> grades,
-    GpaAlgorithm algorithm = GpaAlgorithm.hbu4,
+    GpaAlgorithm algorithm = GpaAlgorithm.hbu5,
   }) {
     if (grades.isEmpty) {
       return const GpaSummary(
@@ -77,31 +83,38 @@ class GpaCalculator {
     var totalCredits = 0.0;
     var passedCredits = 0.0;
     var totalWeightedPoints = 0.0;
+    var gpaCredits = 0.0;
     var totalWeightedScore = 0.0;
     var scoredCredits = 0.0;
+    var passedCount = 0;
     var failedCount = 0;
 
     for (final item in grades) {
       final credit = item.credit;
-      totalCredits += credit;
-
-      final numericScore = item.score ?? parseScore(item.rawScore);
-
-      if (item.isPassed) {
-        passedCredits += credit;
-      } else {
+      if (!item.isPassed) {
         failedCount++;
+        // 不及格及曾经不及格的挂科记录不计入总学分、加权均分与 GPA
+        continue;
       }
 
-      final point = calculatePoint(numericScore, algorithm);
-      totalWeightedPoints += point * credit;
+      passedCount++;
+      totalCredits += credit;
+      passedCredits += credit;
 
+      final numericScore = item.score ?? parseScore(item.rawScore);
       totalWeightedScore += numericScore * credit;
       scoredCredits += credit;
+
+      if (item.countsInGpa) {
+        final point = (algorithm == GpaAlgorithm.hbu5 && item.gradePoint > 0)
+            ? item.gradePoint
+            : calculatePoint(numericScore, algorithm);
+        totalWeightedPoints += point * credit;
+        gpaCredits += credit;
+      }
     }
 
-    final gpa =
-        totalCredits > 0 ? (totalWeightedPoints / totalCredits) : 0.0;
+    final gpa = gpaCredits > 0 ? (totalWeightedPoints / gpaCredits) : 0.0;
     final weightedAverage =
         scoredCredits > 0 ? (totalWeightedScore / scoredCredits) : 0.0;
 
@@ -110,7 +123,7 @@ class GpaCalculator {
       weightedAverage: double.parse(weightedAverage.toStringAsFixed(1)),
       totalCredits: totalCredits,
       passedCredits: passedCredits,
-      courseCount: grades.length,
+      courseCount: passedCount,
       failedCoursesCount: failedCount,
     );
   }
@@ -121,10 +134,17 @@ class GpaCalculator {
     final directVal = double.tryParse(trimmed);
     if (directVal != null) return directVal;
 
-    // 常见等第成绩换算（先判定「不及格」以防命中「及格」）
+    // 常见等第成绩换算（先判定未通过/不及格状态，再匹配及格/通过）
+    if (trimmed.contains('未通过') ||
+        trimmed.contains('缺考') ||
+        trimmed.contains('作弊') ||
+        trimmed.contains('违纪') ||
+        trimmed.contains('取消')) {
+      return 0;
+    }
     if (trimmed.contains('不及格') ||
         trimmed.contains('不合格') ||
-        trimmed.contains('F')) {
+        trimmed.toUpperCase() == 'F') {
       return 50;
     }
     if (trimmed.contains('优') || trimmed.contains('A')) return 95;
@@ -141,8 +161,17 @@ class GpaCalculator {
     if (score < 60) return 0;
 
     switch (algorithm) {
+      case GpaAlgorithm.hbu5:
+        if (score < 65) {
+          return double.parse((1 + (score - 60) * 0.2).toStringAsFixed(2));
+        }
+        if (score < 95) {
+          return double.parse((2 + (score - 65) * 0.1).toStringAsFixed(2));
+        }
+        return 5;
+
       case GpaAlgorithm.hbu4:
-        // 河大 4.0：60 分对应 1.0，90 分及以上满绩 4.0
+        // 4.0 线性参考：60 分对应 1.0，90 分及以上满绩 4.0
         final point = (score - 60) / 10 + 1;
         return math.min(4, math.max(0, point));
 

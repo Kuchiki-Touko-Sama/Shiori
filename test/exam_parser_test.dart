@@ -95,5 +95,111 @@ void main() {
       expect(exam.parsedDateTime, DateTime(2026, 11, 23, 15));
       expect(exam.isFinished, isTrue);
     });
+
+    test('解析标签与值换行的 Ace Admin 嵌套 widget-box 时间轴卡片（含全角括号与空座位号）', () {
+      const splitTagHtml = '''
+      <html>
+        <body>
+          <div class="widget-box">
+            <div class="widget-header"><h5>考试时间轴</h5></div>
+            <div class="widget-body">
+              <div class="timeline-container">
+                <div class="timeline-item">
+                  <div class="timeline-info">20261123</div>
+                  <div class="widget-box">
+                    <div class="widget-header">
+                      <h5>（1323S04008-01）智能仪表与工业总线</h5>
+                    </div>
+                    <div class="widget-body">
+                      <div class="widget-main">
+                        <div><span>考试名称：</span><span>第13周结课考试</span></div>
+                        <div>
+                          <span>考试时间：</span>
+                          <span>13周 2026-11-23 星期一 15:00-16:30</span>
+                        </div>
+                        <div>
+                          <span>地点：</span>
+                          <span>七一路校区 七一路校区A2座 A2二阶</span>
+                        </div>
+                        <div><span>座位号：</span></div>
+                        <div><span>准考证号：</span></div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </body>
+      </html>
+      ''';
+
+      final exams = parser.parse(splitTagHtml);
+      expect(exams, hasLength(1));
+      final exam = exams.first;
+      expect(exam.courseName, '智能仪表与工业总线');
+      expect(exam.examType, '第13周结课考试');
+      expect(exam.examDate, '2026-11-23');
+      expect(exam.location, '七一路校区 七一路校区A2座 A2二阶');
+      expect(exam.seatNumber, isEmpty);
+      expect(exam.isFinished, isTrue);
+    });
+
+    test('解析教务系统真实 HTML：考试名称与考试时间同行、时间字段多行折行及含 nbsp', () {
+      const liveCapturedHtml = '''
+      <html>
+        <body>
+          <div id="timeline-1">
+            <div class="timeline-container">
+              <div class="timeline-label">
+                <span class="label label-primary"><b>2026-2027学年秋(三学期) </b></span>
+              </div>
+              <div class="timeline-items">
+                <div class="timeline-item clearfix">
+                  <div class="timeline-info">
+                    <font size="1" color="blue">20261123</font>
+                  </div>
+                  <div class="widget-box widget-color-grey">
+                    <div class="widget-header widget-header-small">
+                      <h5 class="widget-title smaller">
+                        （1323S04008-01）智能仪表与工业总线
+                      </h5>
+                    </div>
+                    <div class="widget-body">
+                      <div class="widget-main">
+                        考试名称:&nbsp;第13周结课考试 考试时间:&nbsp;
+                        
+                          13周&nbsp;
+                        
+                        2026-11-23
+                        &nbsp;
+                        星期一
+                        &nbsp;15:00-16:30
+                        地点:&nbsp;七一路校区&nbsp;七一路校区A2座&nbsp;A2二阶
+                        座位号:&nbsp; 准考证号:&nbsp;
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+          <table><thead><tr><th>序号</th><th>课程号</th></tr></thead><tbody></tbody></table>
+        </body>
+      </html>
+      ''';
+
+      final exams = parser.parse(liveCapturedHtml);
+      expect(exams, hasLength(1));
+      final exam = exams.first;
+      expect(exam.courseName, '智能仪表与工业总线');
+      expect(exam.examType, '第13周结课考试');
+      expect(exam.examDate, '2026-11-23');
+      expect(exam.examTime, '13周 2026-11-23 星期一 15:00-16:30');
+      expect(exam.location, '七一路校区 七一路校区A2座 A2二阶');
+      expect(exam.seatNumber, isEmpty);
+      expect(exam.parsedDateTime, DateTime(2026, 11, 23, 15));
+      expect(exam.isFinished, isTrue);
+    });
   });
 }

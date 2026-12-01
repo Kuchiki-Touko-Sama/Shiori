@@ -51,12 +51,12 @@ void main() {
       expect(semesters.contains('2024-2025学年春季学期'), isTrue);
       expect(semesters.contains('2025-2026学年秋季学期'), isTrue);
 
-      // 验证 GPA 计算准确运行
+      // 验证 GPA 计算严格对齐河北大学官方 5.0 绩点（74 门真实成绩 = 2.64）
       final overallGpa = GpaCalculator.calculate(
         grades: grades,
       );
-      expect(overallGpa.gpa, greaterThan(2.0));
-      expect(overallGpa.gpa, lessThan(4.5));
+      expect(overallGpa.gpa, 2.64);
+      expect(overallGpa.failedCoursesCount, 0);
       expect(overallGpa.totalCredits, greaterThan(50.0));
     });
   });

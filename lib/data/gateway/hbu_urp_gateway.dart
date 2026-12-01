@@ -120,11 +120,38 @@ class HbuUrpGateway implements EduSystemGateway {
     _cachedProbedEvaluations = null;
   }
 
+  static bool _isAuthRedirectUri(Uri uri) {
+    final lower = uri.toString().toLowerCase();
+    return lower.contains('cas.hbu.edu.cn') ||
+        lower.contains('lyuapserver/login') ||
+        lower.endsWith('/login') ||
+        lower.contains('/login?') ||
+        lower.contains('cas_login=true');
+  }
+
   static bool _isAuthRedirectHtml(String content) {
-    return content.contains('统一身份认证') ||
-        content.contains('WEBVPN资源访问系统') ||
-        content.contains('lyuapServer') ||
-        content.contains('cas_login=true');
+    if (content.contains('WEBVPN资源访问系统') ||
+        content.contains('cas_login=true') ||
+        content.contains('lyuapServer/login')) {
+      return true;
+    }
+    // 仅当同时包含统一身份认证与典型登录表单元素时才判定为认证拦截页，
+    // 避免 URP 正常业务页面因导航栏/登出脚本提及统一身份认证或 lyuapServer 而被误判丢弃
+    if (content.contains('统一身份认证') &&
+        (content.contains('password') ||
+            content.contains('userName') ||
+            content.contains('算术答案') ||
+            content.contains('短信登录'))) {
+      return true;
+    }
+    if ((content.contains('您尚未登录') ||
+            content.contains('用户未登录') ||
+            content.contains('会话已过期')) &&
+        !content.contains('URP高校教务管理系统') &&
+        !content.contains('考试时间轴')) {
+      return true;
+    }
+    return false;
   }
 
   @override
@@ -255,6 +282,71 @@ class HbuUrpGateway implements EduSystemGateway {
     return _cachedProbedCourses ?? const <Course>[];
   }
 
+  Future<List<ExamItem>> _requestAndParseExams(
+    String url, {
+    bool isPost = false,
+    String? referer,
+  }) async {
+    final options = Options(
+      responseType: ResponseType.bytes,
+      headers: {
+        'Accept': isPost
+            ? 'application/json, text/javascript, */*; q=0.01'
+            : 'text/html,application/xhtml+xml,application/json,*/*',
+        if (isPost) 'X-Requested-With': 'XMLHttpRequest',
+        'Referer': ?referer,
+      },
+      validateStatus: (status) => status != null && status < 400,
+    );
+    final response = isPost
+        ? await dio.post<List<int>>(url, options: options)
+        : await dio.get<List<int>>(url, options: options);
+    final bytes = response.data;
+    if (bytes == null || bytes.isEmpty || _isAuthRedirectUri(response.realUri)) {
+      return const <ExamItem>[];
+    }
+    final content = _decodeBytes(bytes);
+    if (_isAuthRedirectHtml(content)) {
+      return const <ExamItem>[];
+    }
+
+    final detectedWeek = SemesterWeekHelper.extractTeachingWeek(content);
+    if (detectedWeek != null) {
+      setDetectedCurrentWeek(detectedWeek);
+    }
+
+    final exams = examParser.parse(content);
+    if (exams.isNotEmpty) {
+      return exams;
+    }
+
+    // 若 index 页面采用动态 Token 异步加载考试 JSON，则追踪发起请求
+    if (!isPost) {
+      final dynamicMatch = RegExp(
+        '((?:/student/examinationManagement/)?(?:[a-zA-Z0-9_-]+/)?examPlan/(?:[a-zA-Z0-9_-]+/)?(?:data|callback))',
+      ).firstMatch(content);
+      if (dynamicMatch != null) {
+        final rawPath = dynamicMatch.group(1)!;
+        final dynamicUrl = rawPath.startsWith('/')
+            ? '$hbuJwxtBase$rawPath'
+            : '$hbuJwxtBase/student/examinationManagement/$rawPath';
+        final subExams = await _requestAndParseExams(
+          dynamicUrl,
+          referer: url,
+        );
+        if (subExams.isNotEmpty) {
+          return subExams;
+        }
+        return await _requestAndParseExams(
+          dynamicUrl,
+          isPost: true,
+          referer: url,
+        );
+      }
+    }
+    return const <ExamItem>[];
+  }
+
   @override
   Future<List<ExamItem>> getExams({String? semester}) async {
     // 1. 若已有前端探针注入的权威真实考试，优先直接呈现
@@ -264,6 +356,7 @@ class HbuUrpGateway implements EduSystemGateway {
 
     final candidateUrls = [
       '$hbuJwxtBase/student/examinationManagement/examPlan/index',
+      '$hbuJwxtBase/student/examinationManagement/examPlan/data',
       '$hbuJwxtHttpBase/student/examinationManagement/examPlan/index',
       '$hbuJwxtBase/student/examination/examArrangement/index',
       '$hbuJwxtBase/student/examination/examArrangement/data',
@@ -273,52 +366,25 @@ class HbuUrpGateway implements EduSystemGateway {
 
     for (final url in candidateUrls) {
       try {
-        var response = await dio.get<List<int>>(
+        final exams = await _requestAndParseExams(
           url,
-          options: Options(
-            responseType: ResponseType.bytes,
-            headers: const {
-              'Accept': 'text/html,application/xhtml+xml,application/json,*/*',
-            },
-            validateStatus: (status) => status != null && status < 400,
-          ),
+          referer: '$hbuJwxtBase/index',
         );
-
-        var bytes = response.data;
-        if (bytes != null && bytes.isNotEmpty) {
-          final content = _decodeBytes(bytes);
-          if (!_isAuthRedirectHtml(content)) {
-            final exams = examParser.parse(content);
-            if (exams.isNotEmpty) {
-              _cachedProbedExams = exams;
-              return exams;
-            }
-          }
+        if (exams.isNotEmpty) {
+          _cachedProbedExams = exams;
+          return exams;
         }
 
         // 若为数据接口且 GET 未果，尝试 POST 请求
-        if (url.endsWith('/data')) {
-          response = await dio.post<List<int>>(
+        if (url.endsWith('/data') || url.endsWith('/callback')) {
+          final postExams = await _requestAndParseExams(
             url,
-            options: Options(
-              responseType: ResponseType.bytes,
-              headers: const {
-                'Accept': 'application/json, text/javascript, */*; q=0.01',
-                'X-Requested-With': 'XMLHttpRequest',
-              },
-              validateStatus: (status) => status != null && status < 400,
-            ),
+            isPost: true,
+            referer: '$hbuJwxtBase/index',
           );
-          bytes = response.data;
-          if (bytes != null && bytes.isNotEmpty) {
-            final content = _decodeBytes(bytes);
-            if (!_isAuthRedirectHtml(content)) {
-              final exams = examParser.parse(content);
-              if (exams.isNotEmpty) {
-                _cachedProbedExams = exams;
-                return exams;
-              }
-            }
+          if (postExams.isNotEmpty) {
+            _cachedProbedExams = postExams;
+            return postExams;
           }
         }
       } on Exception {
@@ -330,75 +396,234 @@ class HbuUrpGateway implements EduSystemGateway {
     return const <ExamItem>[];
   }
 
+  /// 拉取单个 URP 成绩分类页（提取动态 Token 并回退到静态端点 / 页面内联表格）。
+  Future<List<GradeItem>> _fetchScoreCategory(
+    String category, {
+    List<String>? callbackSubPaths,
+    List<String> actions = const <String>['callback', 'data'],
+  }) async {
+    final indexUrl =
+        '$hbuJwxtBase/student/integratedQuery/scoreQuery/$category/index';
+    final subPaths = callbackSubPaths ?? <String>[category];
+    try {
+      final indexResp = await dio.get<List<int>>(
+        indexUrl,
+        options: Options(
+          responseType: ResponseType.bytes,
+          headers: const {
+            'Accept': 'text/html,application/xhtml+xml,*/*',
+            'Referer': '$hbuJwxtBase/index',
+          },
+          validateStatus: (status) => status != null && status < 400,
+        ),
+      );
+      final indexBytes = indexResp.data;
+      if (indexBytes == null ||
+          indexBytes.isEmpty ||
+          _isAuthRedirectUri(indexResp.realUri)) {
+        return const <GradeItem>[];
+      }
+      final indexHtml = _decodeBytes(indexBytes);
+      if (_isAuthRedirectHtml(indexHtml)) {
+        return const <GradeItem>[];
+      }
+
+      final detectedWeek = SemesterWeekHelper.extractTeachingWeek(indexHtml);
+      if (detectedWeek != null) {
+        setDetectedCurrentWeek(detectedWeek);
+      }
+
+      final endpointUrls = <String>[];
+      final subPattern = subPaths.join('|');
+      final tokenPattern = RegExp(
+        'scoreQuery/([a-zA-Z0-9_-]+)/($subPattern)/(callback|data)',
+      );
+      for (final match in tokenPattern.allMatches(indexHtml)) {
+        final token = match.group(1)!;
+        final matchedSub = match.group(2)!;
+        final action = match.group(3)!;
+        final dynamicUrl =
+            '$hbuJwxtBase/student/integratedQuery/scoreQuery/$token/$matchedSub/$action';
+        if (!endpointUrls.contains(dynamicUrl)) {
+          endpointUrls.add(dynamicUrl);
+        }
+      }
+
+      // 仅当未发现动态 Token 时才回退无 Token 的静态 action 路径
+      if (endpointUrls.isEmpty) {
+        for (final subPath in subPaths) {
+          for (final action in actions) {
+            endpointUrls.add(
+              '$hbuJwxtBase/student/integratedQuery/scoreQuery/$subPath/$action',
+            );
+          }
+        }
+      }
+
+      for (final endpointUrl in endpointUrls) {
+        final parsed = await _requestAndParseGrades(
+          endpointUrl,
+          referer: indexUrl,
+          allowPostFallback: true,
+        );
+        if (parsed.isNotEmpty) {
+          return parsed;
+        }
+      }
+
+      // 若页面本身以 HTML 表格或内嵌脚本直接渲染（常见于部分不及格成绩页面）
+      final htmlGrades = gradeParser.parse(indexHtml);
+      if (htmlGrades.isNotEmpty) {
+        return htmlGrades;
+      }
+    } on Exception {
+      // 分类端点拉取失败时不阻断其余成绩分类合并
+    }
+    return const <GradeItem>[];
+  }
+
+  Future<List<GradeItem>> _requestAndParseGrades(
+    String url, {
+    String? referer,
+    bool allowPostFallback = false,
+  }) async {
+    Future<List<GradeItem>?> tryMethod({required bool isPost}) async {
+      final options = Options(
+        responseType: ResponseType.bytes,
+        headers: {
+          'Accept': '*/*',
+          'X-Requested-With': 'XMLHttpRequest',
+          'Referer': ?referer,
+        },
+        validateStatus: (status) => status != null && status < 400,
+      );
+      final resp = isPost
+          ? await dio.post<List<int>>(url, options: options)
+          : await dio.get<List<int>>(url, options: options);
+      final bytes = resp.data;
+      if (bytes == null || bytes.isEmpty || _isAuthRedirectUri(resp.realUri)) {
+        return null;
+      }
+      final content = _decodeBytes(bytes);
+      if (_isAuthRedirectHtml(content)) {
+        return null;
+      }
+      final trimmed = content.trim();
+      final parsed = gradeParser.parse(trimmed);
+      if (parsed.isNotEmpty) {
+        return parsed;
+      }
+      // 若 GET 返回了合法 JSON 但为空（例如暂无挂科），无需再发一次无意义 POST
+      if (!isPost && (trimmed.startsWith('{') || trimmed.startsWith('['))) {
+        return const <GradeItem>[];
+      }
+      return null;
+    }
+
+    try {
+      final getResult = await tryMethod(isPost: false);
+      if (getResult != null) {
+        return getResult;
+      }
+      if (allowPostFallback) {
+        final postResult = await tryMethod(isPost: true);
+        if (postResult != null) {
+          return postResult;
+        }
+      }
+    } on Exception {
+      if (allowPostFallback) {
+        try {
+          final postResult = await tryMethod(isPost: true);
+          if (postResult != null) {
+            return postResult;
+          }
+        } on Exception {
+          // 交由上层兜底
+        }
+      }
+    }
+    return const <GradeItem>[];
+  }
+
+  static List<GradeItem> _mergeAndOrderGrades(List<List<GradeItem>> lists) {
+    String normalizeScoreKey(String raw) {
+      final trimmed = raw.trim();
+      final numVal = double.tryParse(trimmed);
+      if (numVal != null) {
+        return numVal == numVal.truncateToDouble()
+            ? numVal.toInt().toString()
+            : numVal.toString();
+      }
+      return trimmed;
+    }
+
+    final merged = <GradeItem>[];
+    final seenKeys = <String>{};
+    for (final list in lists) {
+      for (final grade in list) {
+        final key =
+            '${grade.courseName.trim()}|${grade.semester.trim()}|${normalizeScoreKey(grade.rawScore)}';
+        if (seenKeys.add(key)) {
+          merged.add(grade);
+        }
+      }
+    }
+
+    if (merged.length <= 1) return merged;
+
+    // 按学期最新优先分组排序，同时保持同一学期内原有顺序稳定
+    final indexed = merged.asMap().entries.toList()
+      ..sort((a, b) {
+        final semCmp = compareSemestersChronologically(
+          b.value.semester,
+          a.value.semester,
+        );
+        if (semCmp != 0) return semCmp;
+        return a.key.compareTo(b.key);
+      });
+    return indexed.map((e) => e.value).toList();
+  }
+
   @override
   Future<List<GradeItem>> getGrades({String? semester}) async {
     // 1. 若已有前端探针注入的权威真实成绩，优先直接呈现
     if (_cachedProbedGrades != null) {
       if (semester != null && semester.isNotEmpty) {
-        return _cachedProbedGrades!.where((g) => g.semester == semester).toList();
+        return _cachedProbedGrades!
+            .where((g) => g.semester == semester)
+            .toList();
       }
       return _cachedProbedGrades!;
     }
 
-    // 2. 优先访问及格成绩主页提取内嵌动态 Token 并发起真实回调请求
-    try {
-      const indexUrl =
-          '$hbuJwxtBase/student/integratedQuery/scoreQuery/allPassingScores/index';
-      final indexResp = await dio.get<List<int>>(
-        indexUrl,
-        options: Options(
-          responseType: ResponseType.bytes,
-          validateStatus: (status) => status != null && status < 400,
-        ),
-      );
-      final indexBytes = indexResp.data;
-      if (indexBytes != null && indexBytes.isNotEmpty) {
-        final indexHtml = _decodeBytes(indexBytes);
-        final detectedWeek = SemesterWeekHelper.extractTeachingWeek(indexHtml);
-        if (detectedWeek != null) {
-          setDetectedCurrentWeek(detectedWeek);
-        }
-        final tokenMatch = RegExp(
-          'scoreQuery/([a-zA-Z0-9_-]+)/allPassingScores/callback',
-        ).firstMatch(indexHtml);
+    // 2. 并行拉取「全部及格成绩」「不及格成绩（真实端点为 unpassed/scores/callback）」「本学期已出分成绩」并去重合并
+    final categoryResults = await Future.wait<List<GradeItem>>([
+      _fetchScoreCategory('allPassingScores'),
+      _fetchScoreCategory(
+        'unpassedScores',
+        callbackSubPaths: const <String>['unpassed/scores', 'unpassedScores'],
+      ),
+      _fetchScoreCategory(
+        'thisTermScores',
+        actions: const <String>['data', 'callback'],
+      ),
+    ]);
 
-        if (tokenMatch != null) {
-          final token = tokenMatch.group(1)!;
-          final realCallbackUrl =
-              '$hbuJwxtBase/student/integratedQuery/scoreQuery/$token/allPassingScores/callback';
-          final scoreResp = await dio.get<List<int>>(
-            realCallbackUrl,
-            options: Options(
-              responseType: ResponseType.bytes,
-              headers: const {
-                'Accept': '*/*',
-                'X-Requested-With': 'XMLHttpRequest',
-              },
-              validateStatus: (status) => status != null && status < 400,
-            ),
-          );
-          final scoreBytes = scoreResp.data;
-          if (scoreBytes != null && scoreBytes.isNotEmpty) {
-            final content = _decodeBytes(scoreBytes);
-            if (!_isAuthRedirectHtml(content)) {
-              final grades = gradeParser.parse(content);
-              if (grades.isNotEmpty) {
-                _cachedProbedGrades = grades;
-                if (semester != null && semester.isNotEmpty) {
-                  return grades.where((g) => g.semester == semester).toList();
-                }
-                return grades;
-              }
-            }
-          }
-        }
+    final merged = _mergeAndOrderGrades(categoryResults);
+    if (merged.isNotEmpty) {
+      _cachedProbedGrades = merged;
+      if (semester != null && semester.isNotEmpty) {
+        return merged.where((g) => g.semester == semester).toList();
       }
-    } on Exception {
-      // 动态 Token 失败走候选端点兜底
+      return merged;
     }
 
     final candidateUrls = [
       '$hbuJwxtBase/student/integratedQuery/scoreQuery/allPassingScores/callback',
+      '$hbuJwxtBase/student/integratedQuery/scoreQuery/unpassed/scores/callback',
+      '$hbuJwxtBase/student/integratedQuery/scoreQuery/unpassedScores/callback',
+      '$hbuJwxtBase/student/integratedQuery/scoreQuery/unpassed/scores/data',
       '$hbuJwxtBase/student/integratedQuery/scoreQuery/allPassingScores/index',
       '$hbuJwxtBase/student/integratedQuery/scoreQuery/allTermScores/index',
       '$hbuJwxtBase/student/integratedQuery/scoreQuery/thisTermScores/index',
@@ -407,44 +632,26 @@ class HbuUrpGateway implements EduSystemGateway {
       '$legacyJwxtBase/bxqcjcxAction.do',
     ];
 
+    final fallbackLists = <List<GradeItem>>[];
     for (final url in candidateUrls) {
-      try {
-        final response = await dio.get<List<int>>(
-          url,
-          options: Options(
-            responseType: ResponseType.bytes,
-            headers: const {
-              'Accept': '*/*',
-              'X-Requested-With': 'XMLHttpRequest',
-            },
-            validateStatus: (status) => status != null && status < 400,
-          ),
-        );
-
-        final bytes = response.data;
-        if (bytes != null && bytes.isNotEmpty) {
-          final content = _decodeBytes(bytes);
-          if (!_isAuthRedirectHtml(content)) {
-            final grades = gradeParser.parse(content);
-            if (grades.isNotEmpty) {
-              _cachedProbedGrades = grades;
-              if (semester != null && semester.isNotEmpty) {
-                return grades.where((g) => g.semester == semester).toList();
-              }
-              return grades;
-            }
-          }
+      final grades = await _requestAndParseGrades(url);
+      if (grades.isNotEmpty) {
+        fallbackLists.add(grades);
+        // 仅在老式整体成绩接口返回结果后直接停止，新式分类回调允许合并及格与不及格
+        if (!url.contains('allPassingScores') &&
+            !url.contains('unpassedScores')) {
+          break;
         }
-      } on Exception {
-        // 当前端点不可用继续尝试
       }
     }
 
-    if (_cachedProbedGrades != null) {
+    final fallbackMerged = _mergeAndOrderGrades(fallbackLists);
+    if (fallbackMerged.isNotEmpty) {
+      _cachedProbedGrades = fallbackMerged;
       if (semester != null && semester.isNotEmpty) {
-        return _cachedProbedGrades!.where((g) => g.semester == semester).toList();
+        return fallbackMerged.where((g) => g.semester == semester).toList();
       }
-      return _cachedProbedGrades!;
+      return fallbackMerged;
     }
 
     return const <GradeItem>[];

@@ -10,6 +10,8 @@ class GradeItem {
     this.courseType = '必修',
     this.semester = '',
     this.examType = '正常考试',
+    this.countsInGpa = true,
+    this.isRetake = false,
   });
 
   factory GradeItem.fromMap(Map<String, dynamic> map) {
@@ -23,6 +25,8 @@ class GradeItem {
       courseType: map['courseType'] as String? ?? '必修',
       semester: map['semester'] as String? ?? '',
       examType: map['examType'] as String? ?? '正常考试',
+      countsInGpa: map['countsInGpa'] as bool? ?? true,
+      isRetake: map['isRetake'] as bool? ?? false,
     );
   }
 
@@ -53,16 +57,29 @@ class GradeItem {
   /// 考试性质（正常考试 / 补考 / 重修）
   final String examType;
 
+  /// 是否计入 GPA 计算（例如部分无绩点的网上通识任选课在教务中为不计绩点）
+  final bool countsInGpa;
+
+  /// 是否为重修课程（对应教务 `studyModeCode == '04'`）
+  final bool isRetake;
+
   /// 是否及格通过
   bool get isPassed {
+    final lower = rawScore.trim().toLowerCase();
+    if (lower.contains('不及格') ||
+        lower.contains('不合格') ||
+        lower.contains('未通过') ||
+        lower.contains('缺考') ||
+        lower.contains('作弊') ||
+        lower.contains('违纪') ||
+        lower.contains('取消') ||
+        lower == 'f') {
+      return false;
+    }
     if (score != null) {
       return score! >= 60;
     }
-    final lower = rawScore.trim().toLowerCase();
-    return !lower.contains('不及格') &&
-        !lower.contains('不合格') &&
-        lower != 'f' &&
-        lower != '0';
+    return lower != '0';
   }
 
   GradeItem copyWith({
@@ -75,6 +92,8 @@ class GradeItem {
     String? courseType,
     String? semester,
     String? examType,
+    bool? countsInGpa,
+    bool? isRetake,
   }) {
     return GradeItem(
       id: id ?? this.id,
@@ -86,6 +105,8 @@ class GradeItem {
       courseType: courseType ?? this.courseType,
       semester: semester ?? this.semester,
       examType: examType ?? this.examType,
+      countsInGpa: countsInGpa ?? this.countsInGpa,
+      isRetake: isRetake ?? this.isRetake,
     );
   }
 
@@ -100,6 +121,8 @@ class GradeItem {
       'courseType': courseType,
       'semester': semester,
       'examType': examType,
+      'countsInGpa': countsInGpa,
+      'isRetake': isRetake,
     };
   }
 }

@@ -298,7 +298,7 @@ class _SummaryHeaderCard extends StatelessWidget {
                               ),
                         ),
                         Text(
-                          '总学分 (${summary.courseCount}门)',
+                          '已获学分 (${summary.courseCount}门)',
                           style: Theme.of(context)
                               .textTheme
                               .bodySmall
@@ -312,6 +312,16 @@ class _SummaryHeaderCard extends StatelessWidget {
                 ),
               ],
             ),
+            if (summary.failedCoursesCount > 0) ...[
+              const SizedBox(height: 10),
+              Text(
+                '另有 ${summary.failedCoursesCount} 条未及格/曾不及格记录不计入学分与绩点',
+                style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                      color: scheme.onSurfaceVariant,
+                      fontSize: 11,
+                    ),
+              ),
+            ],
           ],
         ),
       ),
@@ -578,6 +588,18 @@ class _GradeCard extends StatelessWidget {
     }
 
     return Card(
+      elevation: 0,
+      shadowColor: Colors.transparent,
+      surfaceTintColor: Colors.transparent,
+      color: scheme.surfaceContainerLow,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: BorderSide(
+          color: grade.isPassed
+              ? scheme.outlineVariant.withValues(alpha: 0.45)
+              : scheme.error.withValues(alpha: 0.35),
+        ),
+      ),
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
         child: Row(
@@ -595,7 +617,10 @@ class _GradeCard extends StatelessWidget {
                     overflow: TextOverflow.ellipsis,
                   ),
                   const SizedBox(height: 6),
-                  Row(
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 4,
+                    crossAxisAlignment: WrapCrossAlignment.center,
                     children: [
                       Container(
                         padding: const EdgeInsets.symmetric(
@@ -614,9 +639,50 @@ class _GradeCard extends StatelessWidget {
                           ),
                         ),
                       ),
-                      const SizedBox(width: 8),
+                      if (!grade.isPassed)
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 6,
+                            vertical: 2,
+                          ),
+                          decoration: BoxDecoration(
+                            color: scheme.errorContainer,
+                            borderRadius: BorderRadius.circular(4),
+                          ),
+                          child: Text(
+                            '未及格',
+                            style: TextStyle(
+                              fontSize: 10,
+                              fontWeight: FontWeight.w600,
+                              color: scheme.onErrorContainer,
+                            ),
+                          ),
+                        )
+                      else if (grade.isRetake)
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 6,
+                            vertical: 2,
+                          ),
+                          decoration: BoxDecoration(
+                            color: scheme.tertiaryContainer,
+                            borderRadius: BorderRadius.circular(4),
+                          ),
+                          child: Text(
+                            '重修通过',
+                            style: TextStyle(
+                              fontSize: 10,
+                              fontWeight: FontWeight.w600,
+                              color: scheme.onTertiaryContainer,
+                            ),
+                          ),
+                        ),
                       Text(
-                        '${grade.credit} 学分 · 绩点 ${grade.gradePoint.toStringAsFixed(1)}',
+                        !grade.isPassed
+                            ? '${grade.credit} 学分 · 不计学分与绩点'
+                            : !grade.countsInGpa
+                                ? '${grade.credit} 学分 · 不计绩点'
+                                : '${grade.credit} 学分 · 绩点 ${grade.gradePoint.toStringAsFixed(1)}',
                         style: Theme.of(context).textTheme.bodySmall?.copyWith(
                               color: scheme.onSurfaceVariant,
                             ),

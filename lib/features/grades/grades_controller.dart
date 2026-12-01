@@ -10,7 +10,7 @@ class GradesState {
   const GradesState({
     this.allGrades = const <GradeItem>[],
     this.selectedSemester,
-    this.algorithm = GpaAlgorithm.hbu4,
+    this.algorithm = GpaAlgorithm.hbu5,
     this.isLoading = false,
     this.showTrendChart = true,
     this.errorMessage,
@@ -70,7 +70,13 @@ class GradesState {
         .toList()
       ..sort(compareSemestersChronologically); // 正序
 
-    return sems.map((sem) {
+    return sems
+        .where(
+          (sem) => allGrades.any(
+            (g) => g.semester == sem && g.isPassed && g.countsInGpa,
+          ),
+        )
+        .map((sem) {
       final sGrades = allGrades.where((g) => g.semester == sem).toList();
       final summary = GpaCalculator.calculate(
         grades: sGrades,

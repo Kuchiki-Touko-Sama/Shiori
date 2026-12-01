@@ -50,12 +50,13 @@ class GradeParser {
     final rows = document.querySelectorAll('table tr');
     for (final row in rows) {
       final cells = row.querySelectorAll('td');
-      // 成绩表格通常有 6 列以上
-      if (cells.length < 5) continue;
+      // 成绩表格通常包含课程、学分、成绩至少 3 列
+      if (cells.length < 3) continue;
 
       final rowText = row.text;
       // 过滤表头行
       if (rowText.contains('课程名称') ||
+          rowText.contains('课程名') ||
           rowText.contains('学分') ||
           rowText.contains('成绩') ||
           rowText.contains('序号')) {
@@ -95,19 +96,38 @@ class GradeParser {
           examType = text;
         } else if (RegExp(r'^\d+(\.\d+)?$').hasMatch(text)) {
           final val = double.tryParse(text) ?? 0.0;
-          // 若小于等于 10 通常为学分或绩点，在 (10, 100] 之间为百分制成绩，大于 100 为课程代码
+          // 若小于等于 10 通常为学分或绩点，在 (10, 100] 之间为百分制成绩，大于 100 为课程代码；
+          // 若已读取过学分且数值为整数 0 或 (5, 10]（常见于挂科低分），也允许回填为成绩
           if (val > 10 && val <= 100 && rawScore.isEmpty) {
             rawScore = text;
           } else if (val <= 10 && credit == 0) {
             credit = val;
+          } else if (credit > 0 &&
+              rawScore.isEmpty &&
+              ((val > 5 && val <= 10) || (val == 0 && !text.contains('.')))) {
+            rawScore = text;
           } else if (val <= 5 && gradePoint == 0) {
             gradePoint = val;
+          }
+        } else if (text.contains('不及格') ||
+            text.contains('不合格') ||
+            text.contains('未通过') ||
+            text.contains('缺考') ||
+            text.contains('作弊') ||
+            text.contains('违纪') ||
+            text.contains('取消')) {
+          if (rawScore.isEmpty) {
+            rawScore = text;
           }
         } else if (text.contains('优') ||
             text.contains('良') ||
             text.contains('中') ||
-            text.contains('及格')) {
-          rawScore = text;
+            text.contains('及格') ||
+            text == '合格' ||
+            text == '通过') {
+          if (rawScore.isEmpty) {
+            rawScore = text;
+          }
         } else if (courseName.isEmpty &&
             text.length > 1 &&
             !RegExp(r'^\d+$').hasMatch(text)) {
@@ -128,10 +148,16 @@ class GradeParser {
             score: numericScore,
             gradePoint: gradePoint > 0
                 ? gradePoint
-                : GpaCalculator.calculatePoint(numericScore, GpaAlgorithm.hbu4),
+                : GpaCalculator.calculatePoint(numericScore, GpaAlgorithm.hbu5),
             courseType: courseType,
             semester: semester.isNotEmpty ? semester : '2026-2027-1',
             examType: examType,
+            countsInGpa: numericScore >= 60 &&
+                !rawScore.contains('不及格') &&
+                !rawScore.contains('不合格') &&
+                !rawScore.contains('未通过') &&
+                !rawScore.contains('缺考'),
+            isRetake: examType == '重修',
           ),
         );
       }
@@ -152,24 +178,37 @@ class GradeParser {
           collect(item, parentSemester);
         }
       } else if (data is Map<String, dynamic>) {
+        String sanitizeTerm(dynamic raw) {
+          final text = (raw ?? '').toString().trim();
+          if (text == '尚不及格' || text == '曾不及格' || text == '不及格') {
+            return '';
+          }
+          return text;
+        }
+
         final lnList = data['lnList'];
         if (lnList is List) {
           for (final term in lnList) {
             if (term is Map<String, dynamic>) {
-              final termName = (term['cjlx'] ??
-                      term['cjbh'] ??
-                      term['zxjxjhh'] ??
-                      '')
-                  .toString();
+              final termName = sanitizeTerm(
+                term['zxjxjhh'] ?? term['cjbh'] ?? term['cjlx'],
+              );
               collect(term['cjList'], termName);
             }
           }
+        } else if (data.containsKey('cjList') && data['cjList'] is List) {
+          final termName = sanitizeTerm(
+            data['zxjxjhh'] ?? data['cjbh'] ?? data['cjlx'] ?? parentSemester,
+          );
+          collect(data['cjList'], termName);
         } else if (data.containsKey('list') && data['list'] is List) {
           collect(data['list'], parentSemester);
         } else if (data.containsKey('scoreList') && data['scoreList'] is List) {
           collect(data['scoreList'], parentSemester);
-        } else if (data.containsKey('cjList') && data['cjList'] is List) {
-          collect(data['cjList'], parentSemester);
+        } else if (data.containsKey('rows') && data['rows'] is List) {
+          collect(data['rows'], parentSemester);
+        } else if (data.containsKey('records') && data['records'] is List) {
+          collect(data['records'], parentSemester);
         } else if (data.containsKey('courseName') ||
             data.containsKey('kcm') ||
             data.containsKey('name')) {
@@ -189,14 +228,26 @@ class GradeParser {
           .trim();
       if (courseName.isEmpty) continue;
 
-      final rawScore = (m['courseScore'] ??
+      final unpassedReason = (m['notByReasonName'] ??
+              m['unpassedReasonName'] ??
+              m['wtgyymc'] ??
+              m['wtgyy'] ??
+              m['reason'] ??
+              '')
+          .toString()
+          .trim();
+      var rawScore = (m['courseScore'] ??
               m['cj'] ??
               m['zscj'] ??
               m['score'] ??
               m['gradeName'] ??
+              m['cjfsmc'] ??
               '')
           .toString()
           .trim();
+      if (rawScore.isEmpty && unpassedReason.isNotEmpty) {
+        rawScore = unpassedReason;
+      }
       if (rawScore.isEmpty) continue;
 
       final credit = (m['credit'] is num)
@@ -208,12 +259,32 @@ class GradeParser {
           ? (m['courseScore'] as num).toDouble()
           : (double.tryParse(rawScore) ?? GpaCalculator.parseScore(rawScore));
 
-      final gradePoint = (m['gradePointScore'] is num)
-          ? (m['gradePointScore'] as num).toDouble()
-          : (double.tryParse(
-                  (m['gradePoint'] ?? m['jd'] ?? '').toString()) ??
-              GpaCalculator.calculatePoint(numericScore, GpaAlgorithm.hbu4));
+      final hasExplicitGpKey = m.containsKey('gradePointScore') ||
+          m.containsKey('gradePoint') ||
+          m.containsKey('jd');
+      final rawGpValue = m['gradePointScore'] ?? m['gradePoint'] ?? m['jd'];
+      final parsedGp = (rawGpValue is num)
+          ? rawGpValue.toDouble()
+          : double.tryParse((rawGpValue ?? '').toString().trim());
+      // 若教务 JSON 显式返回 gradePointScore: null（如部分不计绩点的网上通识课），
+      // 保留为不计绩点而不强行按分数反推虚高绩点
+      final countsInGpa = parsedGp != null || !hasExplicitGpKey;
+      final gradePoint = parsedGp ??
+          (hasExplicitGpKey
+              ? 0.0
+              : GpaCalculator.calculatePoint(numericScore, GpaAlgorithm.hbu5));
 
+      final isRetake = m['studyModeCode']?.toString().trim() == '04' ||
+          (m['studyModeName']?.toString().contains('重修') ?? false);
+
+      final idObj = m['id'];
+      final planCode =
+          ((idObj is Map ? idObj['executiveEducationPlanNumber'] : null) ??
+                  m['executiveEducationPlanNumber'] ??
+                  m['zxjxjhh'] ??
+                  '')
+              .toString()
+              .trim();
       var semester =
           (m['semester'] ?? m['_parentSemester'] ?? '').toString().trim();
       final year = m['academicYearCode']?.toString().trim() ?? '';
@@ -221,7 +292,30 @@ class GradeParser {
           m['termCode']?.toString().trim() ??
           '';
       if (year.isNotEmpty && term.isNotEmpty) {
-        semester = '$year学年$term季学期';
+        final normalizedTerm = switch (term) {
+          '1' => '秋',
+          '2' => '春',
+          '3' => '夏',
+          _ => term,
+        };
+        semester = normalizedTerm.endsWith('季学期')
+            ? '$year学年$normalizedTerm'
+            : '$year学年$normalizedTerm季学期';
+      } else if (semester.isEmpty && planCode.isNotEmpty) {
+        final planMatch =
+            RegExp(r'^(\d{4}-\d{4})-([123])(?:-|$)').firstMatch(planCode);
+        if (planMatch != null) {
+          final planYear = planMatch.group(1)!;
+          final planTerm = switch (planMatch.group(2)!) {
+            '1' => '秋',
+            '2' => '春',
+            '3' => '夏',
+            _ => '秋',
+          };
+          semester = '$planYear学年$planTerm季学期';
+        } else {
+          semester = planCode;
+        }
       } else if (semester.isEmpty) {
         semester = year.isNotEmpty ? year : '2025-2026学年秋季学期';
       }
@@ -259,6 +353,8 @@ class GradeParser {
           courseType: courseType,
           semester: semester,
           examType: examType,
+          countsInGpa: countsInGpa,
+          isRetake: isRetake,
         ),
       );
     }
