@@ -1,8 +1,42 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:pointycastle/export.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+/// 从真实 WebVPN 网关动态捕获并核验过的目标站点映射。
+class ValidatedWebVpnTarget {
+  const ValidatedWebVpnTarget({
+    required this.segment,
+    this.schemeOverride,
+    this.portOverride,
+  });
+
+  factory ValidatedWebVpnTarget.fromJson(Map<String, dynamic> json) {
+    return ValidatedWebVpnTarget(
+      segment: json['segment'] as String? ?? '',
+      schemeOverride: json['scheme'] as String?,
+      portOverride: (json['port'] as num?)?.toInt(),
+    );
+  }
+
+  /// WebVPN 路径中的加密主机段（32 位 IV hex + host 密文 hex）。
+  final String segment;
+
+  /// 若真实网关使用特定协议（例如 `zhjw.hbu.cn` 实测走 `https`），覆盖调用方协议。
+  final String? schemeOverride;
+
+  /// 若真实网关附带显式端口（例如 `8080`），覆盖默认端口。
+  final int? portOverride;
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        'segment': segment,
+        if (schemeOverride != null) 'scheme': schemeOverride,
+        if (portOverride != null) 'port': portOverride,
+      };
+}
 
 /// 网瑞达（WRD）WebVPN 加密 URL 改写器。
 ///
@@ -32,9 +66,9 @@ class WebVpnUrlRewriter {
 
   /// 河北大学默认改写器。
   ///
-  /// 密钥配对已于 2026 年抓包与网关前端源码核实：
-  /// var __vpn_host_crypt_key = "wrdvpnisthebest!";
-  /// var __vpn_host_crypt_iv = "wrdvpnisthebest!";
+  /// 密钥配对已于 2026 年实测抓包核实：
+  /// `var __vpn_host_crypt_key = "wrdvpnisthebest!";`
+  /// `var __vpn_host_crypt_iv = "wrdvpnisthebest!";`
   factory WebVpnUrlRewriter.hbu() => WebVpnUrlRewriter(
         webvpnHost: hbuWebVpnHost,
         key: legacyKeyIv,
@@ -59,26 +93,122 @@ class WebVpnUrlRewriter {
   /// 河北大学 WebVPN 网关。
   static const String hbuWebVpnHost = 'v.hbu.cn';
 
-  /// 真实网关验证过的主机密文段缓存映射（如 'zhjw.hbu.cn' -> '777264...'）。
-  static final Map<String, String> _validatedHostSegments = <String, String>{};
+  static const String _kPrefsKeyTargets = 'webvpn.validated_targets_v1';
 
-  /// 注册权威主机密文段（例如从真机 WebView URL 中动态提取）。
+  /// 真实网关验证过的主机映射缓存（如 `zhjw.hbu.cn` -> scheme/segment）。
+  static final Map<String, ValidatedWebVpnTarget> _validatedTargets =
+      <String, ValidatedWebVpnTarget>{};
+
+  static SharedPreferences? _boundPrefs;
+
+  /// 绑定 [SharedPreferences] 并从本地恢复持久化映射，使冷启动 `Dio` 与真机抓包结果一致。
+  static void bindPreferences(SharedPreferences prefs) {
+    _boundPrefs = prefs;
+    hydrateFromPreferences(prefs);
+  }
+
+  /// 从 [SharedPreferences] 加载已持久化的目标映射。
+  static void hydrateFromPreferences(SharedPreferences prefs) {
+    final raw = prefs.getString(_kPrefsKeyTargets);
+    if (raw == null || raw.isEmpty) return;
+    try {
+      final dynamic decoded = jsonDecode(raw);
+      if (decoded is Map<String, dynamic>) {
+        for (final entry in decoded.entries) {
+          final value = entry.value;
+          if (value is Map<String, dynamic>) {
+            final target = ValidatedWebVpnTarget.fromJson(value);
+            if (target.segment.isNotEmpty) {
+              _validatedTargets[entry.key.toLowerCase()] = target;
+            }
+          }
+        }
+      }
+    } on FormatException {
+      // 损坏数据安全忽略
+    }
+  }
+
+  static void _persistTargetsIfBound() {
+    final prefs = _boundPrefs;
+    if (prefs == null) return;
+    final payload = <String, dynamic>{
+      for (final entry in _validatedTargets.entries)
+        entry.key: entry.value.toJson(),
+    };
+    unawaited(prefs.setString(_kPrefsKeyTargets, jsonEncode(payload)));
+  }
+
+  /// 注册权威主机密文段（保持向后兼容，不覆盖请求自身协议）。
   static void registerValidatedSegment(String host, String segment) {
     if (segment.isNotEmpty) {
-      _validatedHostSegments[host.toLowerCase()] = segment;
+      final key = host.toLowerCase();
+      final existing = _validatedTargets[key];
+      _validatedTargets[key] = ValidatedWebVpnTarget(
+        segment: segment,
+        schemeOverride: existing?.schemeOverride,
+        portOverride: existing?.portOverride,
+      );
+      _persistTargetsIfBound();
+    }
+  }
+
+  /// 注册完整权威目标（包含真实代理协议，如 `https`）。
+  static void registerValidatedTarget(
+    String host, {
+    required String segment,
+    String? scheme,
+    int? port,
+  }) {
+    if (segment.isEmpty) return;
+    _validatedTargets[host.toLowerCase()] = ValidatedWebVpnTarget(
+      segment: segment,
+      schemeOverride: scheme?.toLowerCase(),
+      portOverride: port,
+    );
+    _persistTargetsIfBound();
+  }
+
+  /// 从真实 WebVPN URL 自动解析原始主机、协议、端口并持久化注册。
+  static Uri? registerFromWebVpnUri(
+    Uri webvpnUri, {
+    WebVpnUrlRewriter? rewriter,
+  }) {
+    final seg = extractSegment(webvpnUri);
+    if (seg == null) return null;
+    final helper = rewriter ?? WebVpnUrlRewriter.hbu();
+    try {
+      final ordinary = helper.toOrdinary(webvpnUri);
+      final defaultPort = ordinary.scheme == 'https' ? 443 : 80;
+      registerValidatedTarget(
+        ordinary.host,
+        segment: seg,
+        scheme: ordinary.scheme,
+        port: ordinary.port == defaultPort ? null : ordinary.port,
+      );
+      return ordinary;
+    } on FormatException {
+      return null;
     }
   }
 
   /// 获取已注册的主机密文段。
   static String? getValidatedSegment(String host) =>
-      _validatedHostSegments[host.toLowerCase()];
+      _validatedTargets[host.toLowerCase()]?.segment;
 
-  /// 清除缓存（仅用于测试或登出重置）。
-  static void clearValidatedSegments() {
-    _validatedHostSegments.clear();
+  /// 获取已注册的完整权威目标。
+  static ValidatedWebVpnTarget? getValidatedTarget(String host) =>
+      _validatedTargets[host.toLowerCase()];
+
+  /// 清除缓存（用于测试或彻底切换账号重置）。
+  static void clearValidatedSegments({bool clearPersisted = false}) {
+    _validatedTargets.clear();
+    if (clearPersisted && _boundPrefs != null) {
+      unawaited(_boundPrefs!.remove(_kPrefsKeyTargets));
+    }
   }
 
-  /// 尝试从 WebVPN URL 中提取密文段（形如 /http/777264.../ 或 /https/777264.../）。
+  /// 尝试从 WebVPN URL 中提取密文段（形如 `/http/777264.../` 或 `/https/777264.../`）。
   static String? extractSegment(Uri uri) {
     if (uri.pathSegments.length >= 2) {
       final schemePart = uri.pathSegments[0];
@@ -103,19 +233,28 @@ class WebVpnUrlRewriter {
 
   /// 把原始教务地址改写为通过 WebVPN 访问的地址。
   Uri toWebVpn(Uri url) {
-    final scheme = url.scheme;
-    if (scheme != 'http' && scheme != 'https') {
+    final rawScheme = url.scheme;
+    if (rawScheme != 'http' && rawScheme != 'https') {
       throw ArgumentError.value(url, 'url', '仅支持 http/https 地址');
     }
+
+    final known = _validatedTargets[url.host.toLowerCase()];
+    final effectiveScheme = known?.schemeOverride ?? rawScheme;
+
     // Uri 不记录端口是否显式写出，按 scheme 默认端口判断
-    final defaultPort = scheme == 'https' ? 443 : 80;
-    final portPart = url.port == defaultPort ? '' : '-${url.port}';
+    final rawDefaultPort = rawScheme == 'https' ? 443 : 80;
+    final hasExplicitPort = url.hasPort && url.port != rawDefaultPort;
+    final effectivePort =
+        hasExplicitPort ? url.port : known?.portOverride;
+    final effectiveDefaultPort = effectiveScheme == 'https' ? 443 : 80;
+    final portPart = (effectivePort == null || effectivePort == effectiveDefaultPort)
+        ? ''
+        : '-$effectivePort';
 
     // 优先采用从真机 WebView 动态捕获并校验过的权威密文段
-    final knownSegment = _validatedHostSegments[url.host.toLowerCase()];
     final String segment;
-    if (knownSegment != null && knownSegment.isNotEmpty) {
-      segment = knownSegment;
+    if (known != null && known.segment.isNotEmpty) {
+      segment = known.segment;
     } else {
       final cipherHex = _toHex(
         _cfb128(
@@ -129,7 +268,7 @@ class WebVpnUrlRewriter {
 
     final path = url.path.startsWith('/') ? url.path : '/${url.path}';
     final target =
-        'https://$webvpnHost/$scheme$portPart/$segment$path';
+        'https://$webvpnHost/$effectiveScheme$portPart/$segment$path';
     return url.hasQuery
         ? Uri.parse('$target?${url.query}')
         : Uri.parse(target);

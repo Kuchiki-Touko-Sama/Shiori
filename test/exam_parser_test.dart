@@ -51,5 +51,49 @@ void main() {
       expect(math.parsedDateTime!.hour, 14);
       expect(math.parsedDateTime!.minute, 30);
     });
+
+    test('解析新版 URP 考试时间轴卡片 HTML（含空表格且已考完科目）', () {
+      const timelineHtml = '''
+      <html>
+        <body>
+          <div>考试时间轴</div>
+          <div class="timeline-container">
+            <div class="timeline-item">
+              <div class="timeline-info">20261123</div>
+              <div class="widget-box">
+                <div class="widget-header">
+                  <h5 class="widget-title">(1323S04008-01) 智能仪表与工业总线</h5>
+                </div>
+                <div class="widget-body">
+                  <div class="widget-main">
+                    <div>考试名称：第13周结课考试</div>
+                    <div>考试时间：13周 2026-11-23 星期一 15:00-16:30</div>
+                    <div>地点：七一路校区 七一路校区A2座 A2二阶</div>
+                    <div>座位号：</div>
+                    <div>准考证号：</div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+          <table>
+            <tr><th>序号</th><th>课程号</th><th>课程名</th><th>考试名称</th><th>考试时间</th></tr>
+          </table>
+        </body>
+      </html>
+      ''';
+
+      final exams = parser.parse(timelineHtml);
+      expect(exams, hasLength(1));
+      final exam = exams.first;
+      expect(exam.courseName, '智能仪表与工业总线');
+      expect(exam.examType, '第13周结课考试');
+      expect(exam.examDate, '2026-11-23');
+      expect(exam.examTime, '13周 2026-11-23 星期一 15:00-16:30');
+      expect(exam.location, '七一路校区 七一路校区A2座 A2二阶');
+      expect(exam.seatNumber, isEmpty);
+      expect(exam.parsedDateTime, DateTime(2026, 11, 23, 15));
+      expect(exam.isFinished, isTrue);
+    });
   });
 }

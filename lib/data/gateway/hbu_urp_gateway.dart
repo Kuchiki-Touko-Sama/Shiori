@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'package:dio/dio.dart';
 import 'package:fast_gbk/fast_gbk.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:shiori/core/calendar/semester_week.dart';
 import 'package:shiori/core/network/dio_client.dart';
 import 'package:shiori/data/gateway/edu_gateway.dart';
 import 'package:shiori/data/models/course.dart';
@@ -29,8 +30,9 @@ class HbuUrpGateway implements EduSystemGateway {
   final GradeParser gradeParser;
   final EvaluationParser evaluationParser;
 
-  /// URP 内网入口配置（河北大学综合教务为 zhjw.hbu.cn，协议为 http）
-  static const String hbuJwxtBase = 'http://zhjw.hbu.cn';
+  /// URP 内网入口配置（河北大学综合教务为 zhjw.hbu.cn，实测 WebVPN 代理下协议为 https）
+  static const String hbuJwxtBase = 'https://zhjw.hbu.cn';
+  static const String hbuJwxtHttpBase = 'http://zhjw.hbu.cn';
   static const String legacyJwxtBase = 'http://jwxt.hbu.edu.cn';
 
   /// 缓存经过真实会话探测抓取到的课程列表
@@ -44,6 +46,21 @@ class HbuUrpGateway implements EduSystemGateway {
 
   /// 缓存经过真实会话探测抓取到的评教列表
   static List<EvaluationItem>? _cachedProbedEvaluations;
+
+  /// 最近一次从 URP 校历头部提取到的真实教学周
+  static int? _detectedCurrentWeek;
+
+  /// 获取最近提取到的真实当前周次
+  static int? get detectedCurrentWeek => _detectedCurrentWeek;
+
+  /// 更新最近提取到的真实当前周次
+  static void setDetectedCurrentWeek(int? week) {
+    if (week != null &&
+        week >= SemesterWeekHelper.minWeek &&
+        week <= SemesterWeekHelper.maxWeek) {
+      _detectedCurrentWeek = week;
+    }
+  }
 
   /// 注册/更新权威课表缓存（例如登录时由 WebView 探针直接同源注入）
   static void setProbedCourses(List<Course> courses) {
@@ -91,6 +108,25 @@ class HbuUrpGateway implements EduSystemGateway {
     _cachedProbedCourses = null;
   }
 
+  static void clearProbedExams() {
+    _cachedProbedExams = null;
+  }
+
+  static void clearProbedGrades() {
+    _cachedProbedGrades = null;
+  }
+
+  static void clearProbedEvaluations() {
+    _cachedProbedEvaluations = null;
+  }
+
+  static bool _isAuthRedirectHtml(String content) {
+    return content.contains('统一身份认证') ||
+        content.contains('WEBVPN资源访问系统') ||
+        content.contains('lyuapServer') ||
+        content.contains('cas_login=true');
+  }
+
   @override
   Future<List<Course>> getTimetable({String? semester}) async {
     // 1. 若已有前端探针注入的权威真实课表，优先直接呈现
@@ -112,6 +148,10 @@ class HbuUrpGateway implements EduSystemGateway {
       final indexBytes = indexResp.data;
       if (indexBytes != null && indexBytes.isNotEmpty) {
         final indexHtml = _decodeBytes(indexBytes);
+        final detectedWeek = SemesterWeekHelper.extractTeachingWeek(indexHtml);
+        if (detectedWeek != null) {
+          setDetectedCurrentWeek(detectedWeek);
+        }
         final tokenMatch = RegExp(
           'thisSemesterCurriculum/([a-zA-Z0-9_-]+)/ajaxStudentSchedule',
         ).firstMatch(indexHtml);
@@ -134,10 +174,12 @@ class HbuUrpGateway implements EduSystemGateway {
           final schedBytes = scheduleResp.data;
           if (schedBytes != null && schedBytes.isNotEmpty) {
             final content = _decodeBytes(schedBytes);
-            final courses = timetableParser.parse(content);
-            if (courses.isNotEmpty) {
-              _cachedProbedCourses = courses;
-              return courses;
+            if (!_isAuthRedirectHtml(content)) {
+              final courses = timetableParser.parse(content);
+              if (courses.isNotEmpty) {
+                _cachedProbedCourses = courses;
+                return courses;
+              }
             }
           }
         }
@@ -152,7 +194,7 @@ class HbuUrpGateway implements EduSystemGateway {
       '$hbuJwxtBase/student/courseSelect/calendarSchedule/index',
       '$hbuJwxtBase/student/courseSelect/thisSemesterCurriculum/index',
       '$hbuJwxtBase/student/courseSelect/courseSchedule/index',
-      'http://zhjw.hbu.cn/student/courseSelect/thisSemesterCurriculum/ajaxStudentSchedule/curr/callback',
+      '$hbuJwxtHttpBase/student/courseSelect/thisSemesterCurriculum/ajaxStudentSchedule/curr/callback',
       '$hbuJwxtBase/xkAction.do?actionType=6',
       '$legacyJwxtBase/xkAction.do?actionType=6',
     ];
@@ -171,10 +213,12 @@ class HbuUrpGateway implements EduSystemGateway {
         var bytes = response.data;
         if (bytes != null && bytes.isNotEmpty) {
           final content = _decodeBytes(bytes);
-          final courses = timetableParser.parse(content);
-          if (courses.isNotEmpty) {
-            _cachedProbedCourses = courses;
-            return courses;
+          if (!_isAuthRedirectHtml(content)) {
+            final courses = timetableParser.parse(content);
+            if (courses.isNotEmpty) {
+              _cachedProbedCourses = courses;
+              return courses;
+            }
           }
         }
 
@@ -194,10 +238,12 @@ class HbuUrpGateway implements EduSystemGateway {
           bytes = response.data;
           if (bytes != null && bytes.isNotEmpty) {
             final content = _decodeBytes(bytes);
-            final courses = timetableParser.parse(content);
-            if (courses.isNotEmpty) {
-              _cachedProbedCourses = courses;
-              return courses;
+            if (!_isAuthRedirectHtml(content)) {
+              final courses = timetableParser.parse(content);
+              if (courses.isNotEmpty) {
+                _cachedProbedCourses = courses;
+                return courses;
+              }
             }
           }
         }
@@ -206,12 +252,7 @@ class HbuUrpGateway implements EduSystemGateway {
       }
     }
 
-    if (_cachedProbedCourses != null) {
-      return _cachedProbedCourses!;
-    }
-
-    _cachedProbedCourses = const <Course>[];
-    return const <Course>[];
+    return _cachedProbedCourses ?? const <Course>[];
   }
 
   @override
@@ -222,9 +263,10 @@ class HbuUrpGateway implements EduSystemGateway {
     }
 
     final candidateUrls = [
+      '$hbuJwxtBase/student/examinationManagement/examPlan/index',
+      '$hbuJwxtHttpBase/student/examinationManagement/examPlan/index',
       '$hbuJwxtBase/student/examination/examArrangement/index',
       '$hbuJwxtBase/student/examination/examArrangement/data',
-      'http://zhjw.hbu.cn/student/examination/examArrangement/index',
       '$hbuJwxtBase/ksAction.do?actionType=7',
       '$legacyJwxtBase/ksAction.do?actionType=7',
     ];
@@ -245,10 +287,12 @@ class HbuUrpGateway implements EduSystemGateway {
         var bytes = response.data;
         if (bytes != null && bytes.isNotEmpty) {
           final content = _decodeBytes(bytes);
-          final exams = examParser.parse(content);
-          if (exams.isNotEmpty) {
-            _cachedProbedExams = exams;
-            return exams;
+          if (!_isAuthRedirectHtml(content)) {
+            final exams = examParser.parse(content);
+            if (exams.isNotEmpty) {
+              _cachedProbedExams = exams;
+              return exams;
+            }
           }
         }
 
@@ -268,10 +312,12 @@ class HbuUrpGateway implements EduSystemGateway {
           bytes = response.data;
           if (bytes != null && bytes.isNotEmpty) {
             final content = _decodeBytes(bytes);
-            final exams = examParser.parse(content);
-            if (exams.isNotEmpty) {
-              _cachedProbedExams = exams;
-              return exams;
+            if (!_isAuthRedirectHtml(content)) {
+              final exams = examParser.parse(content);
+              if (exams.isNotEmpty) {
+                _cachedProbedExams = exams;
+                return exams;
+              }
             }
           }
         }
@@ -280,8 +326,7 @@ class HbuUrpGateway implements EduSystemGateway {
       }
     }
 
-    // 教务系统未安排考试或无考试数据时，直接返回空列表，不展示假数据
-    _cachedProbedExams = const <ExamItem>[];
+    // 未能获取到考试数据时不写入静态空缓存，避免后续强刷被锁死
     return const <ExamItem>[];
   }
 
@@ -295,7 +340,7 @@ class HbuUrpGateway implements EduSystemGateway {
       return _cachedProbedGrades!;
     }
 
-    // 2. 优先访问及格成绩/全部成绩主页提取内嵌动态 Token 并发起真实回调请求
+    // 2. 优先访问及格成绩主页提取内嵌动态 Token 并发起真实回调请求
     try {
       const indexUrl =
           '$hbuJwxtBase/student/integratedQuery/scoreQuery/allPassingScores/index';
@@ -309,6 +354,10 @@ class HbuUrpGateway implements EduSystemGateway {
       final indexBytes = indexResp.data;
       if (indexBytes != null && indexBytes.isNotEmpty) {
         final indexHtml = _decodeBytes(indexBytes);
+        final detectedWeek = SemesterWeekHelper.extractTeachingWeek(indexHtml);
+        if (detectedWeek != null) {
+          setDetectedCurrentWeek(detectedWeek);
+        }
         final tokenMatch = RegExp(
           'scoreQuery/([a-zA-Z0-9_-]+)/allPassingScores/callback',
         ).firstMatch(indexHtml);
@@ -331,13 +380,15 @@ class HbuUrpGateway implements EduSystemGateway {
           final scoreBytes = scoreResp.data;
           if (scoreBytes != null && scoreBytes.isNotEmpty) {
             final content = _decodeBytes(scoreBytes);
-            final grades = gradeParser.parse(content);
-            if (grades.isNotEmpty) {
-              _cachedProbedGrades = grades;
-              if (semester != null && semester.isNotEmpty) {
-                return grades.where((g) => g.semester == semester).toList();
+            if (!_isAuthRedirectHtml(content)) {
+              final grades = gradeParser.parse(content);
+              if (grades.isNotEmpty) {
+                _cachedProbedGrades = grades;
+                if (semester != null && semester.isNotEmpty) {
+                  return grades.where((g) => g.semester == semester).toList();
+                }
+                return grades;
               }
-              return grades;
             }
           }
         }
@@ -351,7 +402,7 @@ class HbuUrpGateway implements EduSystemGateway {
       '$hbuJwxtBase/student/integratedQuery/scoreQuery/allPassingScores/index',
       '$hbuJwxtBase/student/integratedQuery/scoreQuery/allTermScores/index',
       '$hbuJwxtBase/student/integratedQuery/scoreQuery/thisTermScores/index',
-      'http://zhjw.hbu.cn/student/integratedQuery/scoreQuery/allPassingScores/callback',
+      '$hbuJwxtHttpBase/student/integratedQuery/scoreQuery/allPassingScores/callback',
       '$hbuJwxtBase/bxqcjcxAction.do',
       '$legacyJwxtBase/bxqcjcxAction.do',
     ];
@@ -373,13 +424,15 @@ class HbuUrpGateway implements EduSystemGateway {
         final bytes = response.data;
         if (bytes != null && bytes.isNotEmpty) {
           final content = _decodeBytes(bytes);
-          final grades = gradeParser.parse(content);
-          if (grades.isNotEmpty) {
-            _cachedProbedGrades = grades;
-            if (semester != null && semester.isNotEmpty) {
-              return grades.where((g) => g.semester == semester).toList();
+          if (!_isAuthRedirectHtml(content)) {
+            final grades = gradeParser.parse(content);
+            if (grades.isNotEmpty) {
+              _cachedProbedGrades = grades;
+              if (semester != null && semester.isNotEmpty) {
+                return grades.where((g) => g.semester == semester).toList();
+              }
+              return grades;
             }
-            return grades;
           }
         }
       } on Exception {
@@ -394,7 +447,6 @@ class HbuUrpGateway implements EduSystemGateway {
       return _cachedProbedGrades!;
     }
 
-    _cachedProbedGrades = const <GradeItem>[];
     return const <GradeItem>[];
   }
 
@@ -440,7 +492,7 @@ class HbuUrpGateway implements EduSystemGateway {
 
     final candidateUrls = [
       '$hbuJwxtBase/student/teachingEvaluation/teachingEvaluation/search',
-      'http://zhjw.hbu.cn/student/teachingEvaluation/teachingEvaluation/search',
+      '$hbuJwxtHttpBase/student/teachingEvaluation/teachingEvaluation/search',
       '$hbuJwxtBase/student/teachingEvaluation/evaluation/index',
       '$hbuJwxtBase/jxpgXsAction.do?actionType=6',
       '$legacyJwxtBase/jxpgXsAction.do?actionType=6',
@@ -477,10 +529,12 @@ class HbuUrpGateway implements EduSystemGateway {
         final bytes = response.data;
         if (bytes != null && bytes.isNotEmpty) {
           final content = _decodeBytes(bytes);
-          final list = evaluationParser.parseList(content);
-          if (list.isNotEmpty) {
-            _cachedProbedEvaluations = list;
-            return list;
+          if (!_isAuthRedirectHtml(content)) {
+            final list = evaluationParser.parseList(content);
+            if (list.isNotEmpty) {
+              _cachedProbedEvaluations = list;
+              return list;
+            }
           }
         }
       } on Exception {

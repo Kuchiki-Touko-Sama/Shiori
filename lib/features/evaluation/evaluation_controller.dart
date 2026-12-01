@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:shiori/core/session/session_manager.dart';
 import 'package:shiori/data/gateway/hbu_urp_gateway.dart';
 import 'package:shiori/data/models/evaluation.dart';
 
@@ -57,13 +58,22 @@ class EvaluationState {
 class EvaluationController extends Notifier<EvaluationState> {
   @override
   EvaluationState build() {
+    ref.listen(sessionControllerProvider, (prev, next) {
+      if (prev?.status != AuthStatus.authenticated &&
+          next.status == AuthStatus.authenticated) {
+        unawaited(loadEvaluations(forceRefresh: true));
+      }
+    });
     unawaited(Future.microtask(loadEvaluations));
     return const EvaluationState();
   }
 
   /// 加载评教任务列表
-  Future<void> loadEvaluations() async {
-    final cached = HbuUrpGateway.cachedProbedEvaluations;
+  Future<void> loadEvaluations({bool forceRefresh = false}) async {
+    if (forceRefresh) {
+      HbuUrpGateway.clearProbedEvaluations();
+    }
+    final cached = forceRefresh ? null : HbuUrpGateway.cachedProbedEvaluations;
     if (cached != null) {
       state = state.copyWith(
         evaluations: cached,

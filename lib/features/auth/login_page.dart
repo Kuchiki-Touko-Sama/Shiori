@@ -1,19 +1,14 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io' as io;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:shiori/core/network/cookie_jar_provider.dart';
-import 'package:shiori/core/network/webvpn_interceptor.dart';
+import 'package:shiori/core/network/webview_cookie_bridge.dart';
 import 'package:shiori/core/session/session_manager.dart';
 import 'package:shiori/core/transport/webvpn_url.dart';
-import 'package:shiori/data/gateway/hbu_urp_gateway.dart';
-import 'package:shiori/data/parsers/evaluation_parser.dart';
-import 'package:shiori/data/parsers/exam_parser.dart';
-import 'package:shiori/data/parsers/grade_parser.dart';
-import 'package:shiori/data/parsers/timetable_parser.dart';
+import 'package:shiori/features/auth/auth_flow_state.dart';
+import 'package:shiori/features/auth/login_controller.dart';
 import 'package:shiori/features/evaluation/evaluation_controller.dart';
 import 'package:shiori/features/exam/exam_controller.dart';
 import 'package:shiori/features/grades/grades_controller.dart';
@@ -21,16 +16,16 @@ import 'package:shiori/features/timetable/timetable_controller.dart';
 import 'package:shiori/shared/widgets/frosted_app_bar.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 
-/// WebVPN 官方认证登录页面。
+/// 河北大学教务系统分段引导登录页面（方案 B）。
 ///
-/// 通过 WebView 加载河北大学 WebVPN（v.hbu.cn）官方统一认证或直接进入
-/// 本科教务系统（zhjw.hbu.cn）。
-/// 支持智能 DOM 探针自动识别「URP高校教务管理系统」与「欢迎您，XXX」，
-/// 并提供悬浮手动同步逃逸通道，实现稳定、鲁棒的会话跨域桥接。
+/// 支持两条自适应认证路径：
+/// 1. 校外 WebVPN 直登（推荐）：`https://v.hbu.cn/login?cas_login=true` → CAS (+ 短信) → URP；
+/// 2. 融合门户入口：`https://eportal.hbu.edu.cn/#/index56` → CAS → 门户点击「教务系统学生端」（拦截 `target="_blank"`）→ URP。
+///
+/// 在 CAS 阶段支持从 Android Keystore（`SecretStore`）安全自动填充学号与密码，
+/// 抵达 URP 后通过原生 Cookie 通道无损提取并完成 `Dio` 真实探活校验。
 class LoginPage extends ConsumerStatefulWidget {
   const LoginPage({super.key});
-
-  static const String initialUrl = 'https://v.hbu.cn/login';
 
   @override
   ConsumerState<LoginPage> createState() => _LoginPageState();
@@ -38,15 +33,19 @@ class LoginPage extends ConsumerStatefulWidget {
 
 class _LoginPageState extends ConsumerState<LoginPage> {
   WebViewController? _controller;
-  final WebViewCookieManager _cookieManager = WebViewCookieManager();
+
+  final TextEditingController _studentIdController = TextEditingController();
+  final TextEditingController _passwordController = TextEditingController();
 
   bool _isLoading = true;
   double _progress = 0;
-  bool _isSyncing = false;
-  bool _isPortalDetected = false;
-  bool _isUrpDetected = false;
-  String? _detectedUsername;
-  String? _statusHint;
+  bool _obscurePassword = true;
+  bool _showCredentialCard = true;
+
+  String? _lastAutoFilledKey;
+  String? _lastAutoClickedPortalKey;
+  String? _lastAutoClickedVpnKey;
+  Timer? _spaInspectTimer;
 
   @override
   void initState() {
@@ -54,8 +53,15 @@ class _LoginPageState extends ConsumerState<LoginPage> {
     unawaited(_initWebView());
   }
 
+  @override
+  void dispose() {
+    _spaInspectTimer?.cancel();
+    _studentIdController.dispose();
+    _passwordController.dispose();
+    super.dispose();
+  }
+
   Future<void> _initWebView() async {
-    // 单元测试或桌面环境可能未注册 WebViewPlatform，提供安全兜底
     if (kIsWeb ||
         defaultTargetPlatform == TargetPlatform.windows ||
         defaultTargetPlatform == TargetPlatform.linux ||
@@ -63,11 +69,18 @@ class _LoginPageState extends ConsumerState<LoginPage> {
       return;
     }
 
+    final initialUri = ref.read(loginControllerProvider).initialUri;
     final controller = WebViewController();
     await controller.setJavaScriptMode(JavaScriptMode.unrestricted);
     await controller.setUserAgent(
       'Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 '
       '(KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36',
+    );
+    await controller.addJavaScriptChannel(
+      'ShioriAuthChannel',
+      onMessageReceived: (message) {
+        _handleJsChannelMessage(message.message);
+      },
     );
     await controller.setNavigationDelegate(
       NavigationDelegate(
@@ -78,11 +91,18 @@ class _LoginPageState extends ConsumerState<LoginPage> {
             });
           }
         },
+        onNavigationRequest: _handleNavigationRequest,
         onPageStarted: (url) {
           if (mounted) {
             setState(() {
               _isLoading = true;
             });
+          }
+        },
+        onUrlChange: (change) {
+          final url = change.url;
+          if (url != null && url.isNotEmpty) {
+            _scheduleInspect(url, delayMs: 250);
           }
         },
         onPageFinished: (url) async {
@@ -91,11 +111,11 @@ class _LoginPageState extends ConsumerState<LoginPage> {
               _isLoading = false;
             });
           }
-          await _handlePageFinished(url);
+          await _inspectAndGuidePage(url);
         },
       ),
     );
-    await controller.loadRequest(Uri.parse(LoginPage.initialUrl));
+    await controller.loadRequest(initialUri);
 
     if (mounted) {
       setState(() {
@@ -104,611 +124,475 @@ class _LoginPageState extends ConsumerState<LoginPage> {
     }
   }
 
-  /// 检查页面内容、DOM 特征与 Cookie，判断是否已认证成功进入教务系统。
-  Future<void> _handlePageFinished(String url) async {
-    if (_isSyncing) return;
+  NavigationDecision _handleNavigationRequest(NavigationRequest request) {
+    final uri = Uri.tryParse(request.url);
+    if (uri == null) return NavigationDecision.navigate;
 
-    final uri = Uri.tryParse(url);
-    final host = uri?.host.toLowerCase() ?? '';
-    final path = uri?.path.toLowerCase() ?? '';
-    final lowerUrl = url.toLowerCase();
+    final host = uri.host.toLowerCase();
+    final isWebVpnMode =
+        ref.read(sessionControllerProvider).networkMode == NetworkMode.webVpn ||
+            ref.read(loginControllerProvider).entryMode ==
+                LoginEntryMode.webVpnCas;
 
-    // 1. 判断是否处于 WebVPN 门户首页（资源选择界面，未进入任何具体内网服务）
-    final isEncryptedService = path.startsWith('/http/') ||
-        path.startsWith('/https/') ||
-        path.startsWith('/http-') ||
-        path.startsWith('/https-') ||
-        host == 'zhjw.hbu.cn';
+    // 融合门户中「教务系统学生端」的 href 为 http://zhjw.hbu.cn/login，
+    // 校外 WebVPN 模式下直接改写为 WebVPN 加密入口，防止手机流量直连内网超时卡死。
+    if (isWebVpnMode &&
+        (host == 'zhjw.hbu.cn' || host == 'jwxt.hbu.edu.cn')) {
+      final rewritten = WebVpnUrlRewriter.hbu().toWebVpn(uri);
+      unawaited(_controller?.loadRequest(rewritten));
+      return NavigationDecision.prevent;
+    }
 
-    final isVpnPortal = host == 'v.hbu.cn' &&
-        !isEncryptedService &&
-        !lowerUrl.contains('/login') &&
-        !lowerUrl.contains('cas');
+    return NavigationDecision.navigate;
+  }
 
-    if (isVpnPortal) {
+  void _scheduleInspect(String url, {int delayMs = 300}) {
+    _spaInspectTimer?.cancel();
+    _spaInspectTimer = Timer(Duration(milliseconds: delayMs), () {
       if (mounted) {
-        setState(() {
-          _isPortalDetected = true;
-          _isUrpDetected = false;
-          _statusHint = 'WebVPN 连接成功！请在页面中点击「本科教务学生端」';
-        });
+        unawaited(_inspectAndGuidePage(url));
       }
-      // 绝不在此拦截退出，保障用户自主选择并点击进入教务系统
-      return;
-    }
+    });
+  }
 
-    if (lowerUrl.contains('/login') || lowerUrl.contains('sso.hbu.cn')) {
-      if (mounted && _statusHint != '请在此完成账号登录') {
-        setState(() {
-          _isPortalDetected = false;
-          _isUrpDetected = false;
-          _statusHint = '请在此完成账号登录';
-        });
-      }
-      return;
-    }
-
-    var probedUrp = false;
-    String? probedName;
-
-    // 2. 注入 JavaScript 探针探测页面特征（支持新版 URP 教务系统）
-    if (_controller != null && isEncryptedService) {
-      try {
-        final jsProbe = await _controller!.runJavaScriptReturningResult(
-          r'''
-          (function() {
-            var body = document.body ? document.body.innerText : '';
-            var title = document.title || '';
-            var m = body.match(/欢迎您[，,:：\s]*([^\s\n\r<,，!！]+)/);
-            var username = m ? m[1] : '';
-            if (!username) {
-              var el = document.querySelector('.user-name, #username, .name, .userInfo');
-              if (el) username = el.innerText.trim();
-            }
-            var isUrp = title.indexOf('URP') !== -1 ||
-                        body.indexOf('URP高校教务管理系统') !== -1 ||
-                        body.indexOf('主修/辅修方案管理') !== -1 ||
-                        body.indexOf('我的待办任务') !== -1 ||
-                        body.indexOf('培养方案') !== -1 ||
-                        body.indexOf('综合教务') !== -1 ||
-                        body.indexOf('学生课表') !== -1 ||
-                        body.indexOf('欢迎您') !== -1;
-            return JSON.stringify({
-              isUrp: isUrp,
-              username: username
-            });
-          })()
-          ''',
-        );
-
-        final rawString = jsProbe.toString();
-        // 剥离可能外层包裹的字符串引号
-        var cleanJson = rawString;
-        if (cleanJson.startsWith('"') && cleanJson.endsWith('"')) {
-          cleanJson = jsonDecode(cleanJson) as String;
-        }
-
-        final dynamic decoded = jsonDecode(cleanJson);
-        if (decoded is Map<String, dynamic>) {
-          probedUrp = decoded['isUrp'] == true;
-          final uname = (decoded['username'] as String? ?? '').trim();
-          if (uname.isNotEmpty) {
-            probedName = uname;
-          }
-        }
-      } on Exception {
-        // JS 探针偶发异常不影响基础流程
-      }
-    }
-
-    if (mounted && (probedUrp != _isUrpDetected || _isPortalDetected)) {
-      setState(() {
-        _isPortalDetected = false;
-        _isUrpDetected = probedUrp;
-        if (probedName != null) _detectedUsername = probedName;
-      });
-    }
-
-    if (probedUrp) {
-      if (mounted) {
-        setState(() {
-          _statusHint = '已进入教务系统，正在同步课表与成绩...';
-        });
-      }
-
-      // 执行同源嗅探
-      await _performUrpProbe();
-
-      final probedCourseCount = HbuUrpGateway.cachedProbedCourses?.length ?? 0;
-      final probedGradeCount = HbuUrpGateway.cachedProbedGrades?.length ?? 0;
-
-      // 仅当确实成功嗅探到了课表或成绩数据，才自动同步并退出登录页
-      if (probedCourseCount > 0 || probedGradeCount > 0) {
-        await _syncSessionAndComplete(probedUsername: probedName ?? _detectedUsername);
-        return;
-      } else {
-        if (mounted) {
-          setState(() {
-            _statusHint = '已进入教务系统，请进入课表页或点击下方按钮同步';
-          });
+  void _handleJsChannelMessage(String rawMessage) {
+    try {
+      final dynamic decoded = jsonDecode(rawMessage);
+      if (decoded is! Map<String, dynamic>) return;
+      final type = decoded['type'] as String? ?? '';
+      if (type == 'credentials') {
+        ref.read(loginControllerProvider.notifier).captureFormInput(
+              studentId: decoded['userName'] as String?,
+              password: decoded['password'] as String?,
+            );
+      } else if (type == 'url_change') {
+        final href = decoded['href'] as String?;
+        if (href != null && href.isNotEmpty) {
+          _scheduleInspect(href);
         }
       }
+    } on FormatException {
+      // ignore malformed messages
     }
   }
 
-  /// 在 WebView 中直接注入 JS 嗅探 URP 课表、成绩、考试与评教数据并填充权威缓存。
-  Future<void> _performUrpProbe() async {
-    if (_controller == null) return;
+  Future<void> _inspectAndGuidePage(String url) async {
+    final controller = _controller;
+    if (controller == null || !mounted) return;
+    final loginState = ref.read(loginControllerProvider);
+    if (loginState.isBusy || loginState.isCompleted) return;
+
+    final uri = Uri.tryParse(url);
+    if (uri == null) return;
+
+    // 1. 注入拦截 target="_blank" / window.open / hashchange 与表单输入捕获钩子
+    await _injectPageHooks(controller);
+
+    // 2. 轻量 DOM 探针采集当前页特征
+    var domInfo = const <String, dynamic>{};
     try {
-      final jsProbeResult = await _controller!.runJavaScriptReturningResult(
-        r'''
-        (async function() {
-          var prefixMatch = location.pathname.match(new RegExp('^(/https?-[0-9]+/[^/]+|/https?/[^/]+)'));
-          var vpnPrefix = prefixMatch ? prefixMatch[1] : '';
-
-          // 候选端点列表（均拼装真实的 vpnPrefix）
-          var scheduleUrls = [
-            vpnPrefix + '/student/courseSelect/thisSemesterCurriculum/ajaxStudentSchedule/curr/callback',
-            vpnPrefix + '/student/courseSelect/thisSemesterCurriculum/ajaxStudentSchedule/callback',
-            vpnPrefix + '/student/courseSelect/calendarSchedule/index',
-            vpnPrefix + '/student/courseSelect/thisSemesterCurriculum/index'
-          ];
-          var examUrls = [
-            vpnPrefix + '/student/examination/examArrangement/index',
-            vpnPrefix + '/student/examination/examArrangement/data',
-            vpnPrefix + '/ksAction.do?actionType=7'
-          ];
-          var gradeUrls = [
-            vpnPrefix + '/student/integratedQuery/scoreQuery/allPassingScores/index',
-            vpnPrefix + '/student/integratedQuery/scoreQuery/allTermScores/index',
-            vpnPrefix + '/student/integratedQuery/scoreQuery/thisTermScores/index'
-          ];
-          var evalUrls = [
-            vpnPrefix + '/student/teachingEvaluation/teachingEvaluation/search',
-            vpnPrefix + '/student/teachingEvaluation/evaluation/index'
-          ];
-
-          // 1. 从浏览器资源性能时序中嗅探已执行的 Ajax 请求（如有直接命中）
-          try {
-            var perfEntries = (window.performance && window.performance.getEntriesByType)
-                ? window.performance.getEntriesByType('resource')
-                : [];
-            for (var p = 0; p < perfEntries.length; p++) {
-              var pUrl = perfEntries[p].name || '';
-              if (pUrl.indexOf('ajaxStudentSchedule') !== -1 && scheduleUrls.indexOf(pUrl) === -1) {
-                scheduleUrls.unshift(pUrl);
-              }
-              if (pUrl.indexOf('examArrangement') !== -1 && examUrls.indexOf(pUrl) === -1) {
-                examUrls.unshift(pUrl);
-              }
-              if ((pUrl.indexOf('allPassingScores') !== -1 || pUrl.indexOf('scoreQuery') !== -1) && gradeUrls.indexOf(pUrl) === -1) {
-                gradeUrls.unshift(pUrl);
-              }
-              if ((pUrl.indexOf('teachingEvaluation') !== -1 || pUrl.indexOf('evaluation') !== -1) && evalUrls.indexOf(pUrl) === -1) {
-                evalUrls.unshift(pUrl);
-              }
-            }
-          } catch (e) {}
-
-          // 2. 访问课表主页与成绩主页嗅探页面内嵌的动态 Token
-          try {
-            var indexRes = await fetch(vpnPrefix + '/student/courseSelect/thisSemesterCurriculum/index', { credentials: 'include' });
-            if (indexRes.ok) {
-              var indexHtml = await indexRes.text();
-              var mToken = indexHtml.match(new RegExp('thisSemesterCurriculum/([a-zA-Z0-9_-]+)/ajaxStudentSchedule'));
-              if (mToken && mToken[1]) {
-                var token = mToken[1];
-                scheduleUrls.unshift(vpnPrefix + '/student/courseSelect/thisSemesterCurriculum/' + token + '/ajaxStudentSchedule/curr/callback');
-              }
-            }
-          } catch (e) {}
-
-          try {
-            var scoreIndexRes = await fetch(vpnPrefix + '/student/integratedQuery/scoreQuery/allPassingScores/index', { credentials: 'include' });
-            if (scoreIndexRes.ok) {
-              var scoreIndexHtml = await scoreIndexRes.text();
-              var mScoreToken = scoreIndexHtml.match(new RegExp('scoreQuery/([a-zA-Z0-9_-]+)/allPassingScores/callback'));
-              if (mScoreToken && mScoreToken[1]) {
-                var sToken = mScoreToken[1];
-                gradeUrls.unshift(vpnPrefix + '/student/integratedQuery/scoreQuery/' + sToken + '/allPassingScores/callback');
-              }
-            }
-          } catch (e) {}
-
-          // 3. 智能扫描页面上的所有链接与菜单
-          document.querySelectorAll('a, [url], [data-url]').forEach(function(el) {
-            var text = (el.innerText || el.textContent || '').trim();
-            var href = el.getAttribute('href') || el.getAttribute('url') || el.getAttribute('data-url') || '';
-            if (href && href !== '#' && href.indexOf('javascript') === -1) {
-              var full = href.startsWith('http') ? href : (href.startsWith('/') ? (vpnPrefix + href) : (vpnPrefix + '/' + href));
-              if (text.indexOf('课表') !== -1 && scheduleUrls.indexOf(full) === -1) scheduleUrls.unshift(full);
-              if (text.indexOf('考试') !== -1 && examUrls.indexOf(full) === -1) examUrls.unshift(full);
-              if (text.indexOf('成绩') !== -1 && gradeUrls.indexOf(full) === -1) gradeUrls.unshift(full);
-              if ((text.indexOf('评教') !== -1 || text.indexOf('评估') !== -1) && evalUrls.indexOf(full) === -1) evalUrls.unshift(full);
-            }
-          });
-
-          // 提取用户名
-          var body = document.body ? document.body.innerText : '';
-          var m = body.match(/欢迎您[，,:：\s]*([^\s\n\r<,，!！]+)/);
-          var username = m ? m[1] : '';
-
-          var scheduleData = '';
-          for (var i = 0; i < scheduleUrls.length; i++) {
-            try {
-              var sUrl = scheduleUrls[i];
-              var isAjax = sUrl.indexOf('ajaxStudentSchedule') !== -1;
-
-              // 若是 ajax 接口，优先使用 POST 请求并附带 XMLHttpRequest 标头
-              if (isAjax) {
-                var postRes = await fetch(sUrl, {
-                  method: 'POST',
-                  credentials: 'include',
-                  headers: {
-                    'Accept': 'application/json, text/javascript, */*; q=0.01',
-                    'X-Requested-With': 'XMLHttpRequest'
-                  }
-                });
-                if (postRes.ok) {
-                  var tPost = await postRes.text();
-                  if (tPost && tPost.length > 50 && (tPost.indexOf('selectCourseList') !== -1 || tPost.indexOf('dateList') !== -1 || tPost.indexOf('xkxx') !== -1 || tPost.indexOf('courseName') !== -1)) {
-                    scheduleData = tPost;
-                    break;
-                  }
-                }
-              }
-
-              // 常规 GET 请求
-              var res = await fetch(sUrl, { credentials: 'include' });
-              if (res.ok) {
-                var t = await res.text();
-                if (t && t.length > 50 && (t.indexOf('course') !== -1 || t.indexOf('selectCourseList') !== -1 || t.indexOf('dateList') !== -1 || t.indexOf('kcm') !== -1 || t.indexOf('table') !== -1 || t.indexOf('xkxx') !== -1)) {
-                  scheduleData = t;
-                  break;
-                }
-              }
-            } catch (e) {}
-          }
-
-          var examData = '';
-          for (var j = 0; j < examUrls.length; j++) {
-            try {
-              var eUrl = examUrls[j];
-              if (eUrl.indexOf('/data') !== -1) {
-                var postE = await fetch(eUrl, {
-                  method: 'POST',
-                  credentials: 'include',
-                  headers: {
-                    'Accept': 'application/json, text/javascript, */*; q=0.01',
-                    'X-Requested-With': 'XMLHttpRequest'
-                  }
-                });
-                if (postE.ok) {
-                  var tE = await postE.text();
-                  if (tE && tE.length > 50) {
-                    examData = tE;
-                    break;
-                  }
-                }
-              }
-
-              var r2 = await fetch(eUrl, { credentials: 'include' });
-              if (r2.ok) {
-                var t2 = await r2.text();
-                if (t2 && t2.length > 50 && (t2.indexOf('exam') !== -1 || t2.indexOf('考试') !== -1 || t2.indexOf('table') !== -1 || t2.indexOf('data') !== -1)) {
-                  examData = t2;
-                  break;
-                }
-              }
-            } catch (e) {}
-          }
-
-          var gradeData = '';
-          for (var k = 0; k < gradeUrls.length; k++) {
-            try {
-              var gUrl = gradeUrls[k];
-              var gRes = await fetch(gUrl, {
-                credentials: 'include',
-                headers: {
-                  'Accept': '*/*',
-                  'X-Requested-With': 'XMLHttpRequest'
-                }
-              });
-              if (gRes.ok) {
-                var tG = await gRes.text();
-                if (tG && tG.length > 50 && (tG.indexOf('lnList') !== -1 || tG.indexOf('cjList') !== -1 || tG.indexOf('courseScore') !== -1 || tG.indexOf('table') !== -1)) {
-                  gradeData = tG;
-                  break;
-                }
-              }
-            } catch (e) {}
-          }
-
-          var evalData = '';
-          for (var ev = 0; ev < evalUrls.length; ev++) {
-            try {
-              var evUrl = evalUrls[ev];
-              var isSearch = evUrl.indexOf('search') !== -1;
-              var evResp = await fetch(evUrl, {
-                method: isSearch ? 'POST' : 'GET',
-                headers: {
-                  'Accept': 'application/json, text/javascript, */*; q=0.01',
-                  'X-Requested-With': 'XMLHttpRequest'
-                },
-                credentials: 'include'
-              });
-              if (evResp.ok) {
-                var tEv = await evResp.text();
-                if (tEv && tEv.length > 30 && (tEv.indexOf('evaluationContent') !== -1 || tEv.indexOf('questionnaire') !== -1 || tEv.indexOf('data') !== -1)) {
-                  evalData = tEv;
-                  break;
-                }
-              }
-            } catch (e) {}
-          }
-
+      final result = await controller.runJavaScriptReturningResult(
+        '''
+        (function() {
+          var title = document.title || '';
+          var body = document.body ? (document.body.innerText || '') : '';
+          var userInput = document.querySelector('#userName, input[name="username"], #user_name');
+          var pwdInput = document.querySelector('#password, input[type="password"]');
+          var smsInput = document.querySelector('#smsCode, input[name="smsCode"]');
+          var isVisible = function(el) {
+            if (!el) return false;
+            var s = window.getComputedStyle(el);
+            return s.display !== 'none' && s.visibility !== 'hidden' && el.offsetParent !== null;
+          };
+          var portalItem = document.querySelector('a.index_appItem__1NL8x');
+          var casBtn = document.querySelector('#cas-login');
           return JSON.stringify({
-            username: username,
-            schedule: scheduleData,
-            exam: examData,
-            grade: gradeData,
-            evaluation: evalData
+            href: window.location.href || '',
+            title: title,
+            bodyText: body.slice(0, 4000),
+            hasPasswordInput: isVisible(pwdInput),
+            hasVisibleSmsInput: isVisible(smsInput),
+            hasPortalAppItem: !!portalItem,
+            hasWebVpnCasButton: !!casBtn
           });
         })()
         ''',
       );
 
-      var cleanJson = jsProbeResult.toString();
-      if (cleanJson.startsWith('"') && cleanJson.endsWith('"')) {
-        cleanJson = jsonDecode(cleanJson) as String;
+      var clean = result.toString();
+      if (clean.startsWith('"') && clean.endsWith('"')) {
+        clean = jsonDecode(clean) as String;
       }
-      final dynamic parsedResult = jsonDecode(cleanJson);
-      if (parsedResult is Map<String, dynamic>) {
-        final uname = (parsedResult['username'] as String? ?? '').trim();
-        if (uname.isNotEmpty) {
-          _detectedUsername = uname;
-        }
-
-        final rawSched = (parsedResult['schedule'] as String? ?? '').trim();
-        if (rawSched.isNotEmpty) {
-          final probedCourses = const TimetableParser().parse(rawSched);
-          if (probedCourses.isNotEmpty) {
-            HbuUrpGateway.setProbedCourses(probedCourses);
-          }
-        }
-
-        final rawExam = (parsedResult['exam'] as String? ?? '').trim();
-        if (rawExam.isNotEmpty) {
-          final probedExams = const ExamParser().parse(rawExam);
-          if (probedExams.isNotEmpty) {
-            HbuUrpGateway.setProbedExams(probedExams);
-          }
-        }
-
-        final rawGrade = (parsedResult['grade'] as String? ?? '').trim();
-        if (rawGrade.isNotEmpty) {
-          final probedGrades = const GradeParser().parse(rawGrade);
-          if (probedGrades.isNotEmpty) {
-            HbuUrpGateway.setProbedGrades(probedGrades);
-          }
-        }
-
-        final rawEval = (parsedResult['evaluation'] as String? ?? '').trim();
-        if (rawEval.isNotEmpty) {
-          final probedEvals = const EvaluationParser().parseList(rawEval);
-          if (probedEvals.isNotEmpty) {
-            HbuUrpGateway.setProbedEvaluations(probedEvals);
-          }
-        }
+      final dynamic decoded = jsonDecode(clean);
+      if (decoded is Map<String, dynamic>) {
+        domInfo = decoded;
       }
     } on Exception {
-      // 同源嗅探异常不影响主流程
+      // 忽略页面跳转过程中的瞬态 JS 报错
+    }
+
+    if (!mounted) return;
+
+    final effectiveHref = (domInfo['href'] as String?) ?? url;
+    final effectiveUri = Uri.tryParse(effectiveHref) ?? uri;
+
+    final analysis = HbuAuthClassifier.classify(
+      currentUri: effectiveUri,
+      pageTitle: domInfo['title'] as String? ?? '',
+      bodyText: domInfo['bodyText'] as String? ?? '',
+      hasPasswordInput: domInfo['hasPasswordInput'] == true,
+      hasVisibleSmsInput: domInfo['hasVisibleSmsInput'] == true,
+      hasPortalAppItem: domInfo['hasPortalAppItem'] == true,
+      hasWebVpnCasButton: domInfo['hasWebVpnCasButton'] == true,
+    );
+
+    final notifier = ref.read(loginControllerProvider.notifier)
+      ..applyAnalysis(analysis);
+
+    // 3. 按阶段执行自动引导动作
+    switch (analysis.stage) {
+      case AuthFlowStage.casPrimary:
+        await _maybeAutofillCasForm(controller, effectiveHref);
+      case AuthFlowStage.webVpnGate:
+        await _maybeTriggerWebVpnCas(controller, effectiveHref);
+      case AuthFlowStage.eportal:
+        await _maybeClickPortalUrp(controller, effectiveHref);
+      case AuthFlowStage.casMfaSms:
+        // 手机验证码阶段需用户手工操作，自动收起无关干扰提示
+        break;
+      case AuthFlowStage.urpReady:
+        final ok = await notifier.finalizeLogin(activePageUri: effectiveUri);
+        if (ok && mounted) {
+          await _refreshAppDataAndClose();
+        }
+      case AuthFlowStage.initial:
+      case AuthFlowStage.verifying:
+      case AuthFlowStage.completed:
+        break;
     }
   }
 
-  /// 提取 WebView Cookie 并桥接持久化至原生 CookieJar，更新会话状态。
-  Future<void> _syncSessionAndComplete({
-    List<WebViewCookie>? cookies,
-    String? probedUsername,
-  }) async {
-    if (_isSyncing) return;
-    setState(() {
-      _isSyncing = true;
-      _statusHint = '认证成功，正在同步教务会话...';
-    });
-
+  Future<void> _injectPageHooks(WebViewController controller) async {
     try {
-      final cookieJar = ref.read(cookieJarProvider);
-      final vpnUri = Uri.parse('https://v.hbu.cn/');
-      final zhjwUri = Uri.parse('http://zhjw.hbu.cn/');
+      await controller.runJavaScript(
+        '''
+        (function() {
+          if (window.__shioriHooksInstalled) return;
+          window.__shioriHooksInstalled = true;
 
-      final allCookies = cookies ?? await _cookieManager.getCookies(domain: vpnUri);
+          // 1. 拦截 window.open 与 target="_blank"，统一在当前 WebView 打开（修复融合门户点击无响应）
+          window.open = function(url) {
+            if (url) { window.location.href = url; }
+            return window;
+          };
+          document.addEventListener('click', function(e) {
+            var a = e.target && e.target.closest ? e.target.closest('a') : null;
+            if (a && a.getAttribute('target') === '_blank') {
+              a.removeAttribute('target');
+            }
+          }, true);
 
-      // 若当前页面另有 URL，也一并补充采集 Cookie 并动态注册网关权威密文段
-      Uri? activePageUri;
-      if (_controller != null) {
-        try {
-          final curUrl = await _controller!.currentUrl();
-          if (curUrl != null && curUrl.isNotEmpty) {
-            final pageUri = Uri.parse(curUrl);
-            activePageUri = pageUri;
-            final pageCookies =
-                await _cookieManager.getCookies(domain: pageUri);
-            for (final pc in pageCookies) {
-              if (!allCookies.any((c) => c.name == pc.name)) {
-                allCookies.add(pc);
+          // 2. 监听 SPA Hash 路由变化
+          window.addEventListener('hashchange', function() {
+            if (window.ShioriAuthChannel) {
+              window.ShioriAuthChannel.postMessage(JSON.stringify({
+                type: 'url_change',
+                href: window.location.href
+              }));
+            }
+          });
+
+          // 3. 捕获用户手动输入的 CAS 账号密码（提交或失焦时同步至草稿）
+          var captureCreds = function() {
+            var u = document.querySelector('#userName, input[name="username"], #user_name');
+            var p = document.querySelector('#password, input[type="password"]');
+            if (u || p) {
+              if (window.ShioriAuthChannel) {
+                window.ShioriAuthChannel.postMessage(JSON.stringify({
+                  type: 'credentials',
+                  userName: u ? u.value : '',
+                  password: p ? p.value : ''
+                }));
               }
             }
+          };
+          document.addEventListener('input', function(e) {
+            var id = (e.target && e.target.id) || '';
+            if (id === 'userName' || id === 'password' || id === 'user_name') {
+              captureCreds();
+            }
+          }, true);
+          document.addEventListener('submit', captureCreds, true);
+          document.addEventListener('click', function(e) {
+            var btn = e.target && e.target.closest ? e.target.closest('button') : null;
+            if (btn) captureCreds();
+          }, true);
+        })();
+        ''',
+      );
+    } on Exception {
+      // ignore
+    }
+  }
 
-            // 动态捕获当前网关权威 Host Segment 并注册
-            final seg = WebVpnUrlRewriter.extractSegment(pageUri);
-            if (seg != null) {
-              WebVpnUrlRewriter.registerValidatedSegment(
-                'zhjw.hbu.cn',
-                seg,
-              );
+  Future<void> _maybeAutofillCasForm(
+    WebViewController controller,
+    String pageKey,
+  ) async {
+    final state = ref.read(loginControllerProvider);
+    if (state.studentId.trim().isEmpty && state.password.isEmpty) return;
+    if (_lastAutoFilledKey == pageKey) return;
+    _lastAutoFilledKey = pageKey;
+
+    await _fillCasInputs(
+      controller,
+      studentId: state.studentId.trim(),
+      password: state.password,
+      checkRemember: state.rememberPassword,
+    );
+  }
+
+  Future<void> _fillCasInputs(
+    WebViewController controller, {
+    required String studentId,
+    required String password,
+    required bool checkRemember,
+  }) async {
+    final userJson = jsonEncode(studentId);
+    final pwdJson = jsonEncode(password);
+    final remJson = checkRemember ? 'true' : 'false';
+
+    try {
+      await controller.runJavaScript(
+        '''
+        (function() {
+          var setReactInput = function(el, val) {
+            if (!el || !val) return;
+            var proto = window.HTMLInputElement && window.HTMLInputElement.prototype;
+            var desc = proto ? Object.getOwnPropertyDescriptor(proto, 'value') : null;
+            if (desc && desc.set) {
+              desc.set.call(el, val);
+            } else {
+              el.value = val;
+            }
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+          };
+          var u = document.querySelector('#userName, input[name="username"], #user_name');
+          var p = document.querySelector('#password, input[type="password"]');
+          if ($userJson && u && !u.value) setReactInput(u, $userJson);
+          if ($pwdJson && p && !p.value) setReactInput(p, $pwdJson);
+          if ($remJson) {
+            var rem = document.querySelector('#rememberMe');
+            if (rem && !rem.checked) rem.click();
+          }
+        })();
+        ''',
+      );
+    } on Exception {
+      // ignore
+    }
+  }
+
+  Future<void> _maybeTriggerWebVpnCas(
+    WebViewController controller,
+    String pageKey,
+  ) async {
+    if (_lastAutoClickedVpnKey == pageKey) return;
+    _lastAutoClickedVpnKey = pageKey;
+
+    try {
+      await controller.runJavaScript(
+        '''
+        (function() {
+          var casBtn = document.querySelector('#cas-login');
+          if (casBtn) {
+            casBtn.click();
+          }
+        })();
+        ''',
+      );
+    } on Exception {
+      // ignore
+    }
+  }
+
+  Future<void> _maybeClickPortalUrp(
+    WebViewController controller,
+    String pageKey,
+  ) async {
+    if (_lastAutoClickedPortalKey == pageKey) return;
+
+    try {
+      final clicked = await controller.runJavaScriptReturningResult(
+        '''
+        (function() {
+          var items = document.querySelectorAll('a.index_appItem__1NL8x, a');
+          for (var i = 0; i < items.length; i++) {
+            var el = items[i];
+            var text = (el.innerText || el.textContent || '').trim();
+            var href = el.getAttribute('href') || '';
+            if (text.indexOf('教务系统学生端') !== -1 || href.indexOf('zhjw.hbu.cn') !== -1) {
+              el.removeAttribute('target');
+              el.click();
+              return 'clicked';
             }
           }
-        } on Exception {
-          // 忽略二次补充查询异常
-        }
-      }
-
-      final ioCookiesVpn = <io.Cookie>[];
-      final ioCookiesZhjw = <io.Cookie>[];
-      var nameFromCookie = '';
-
-      for (final c in allCookies) {
-        final cookieVpn = io.Cookie(c.name, c.value)
-          ..domain = 'v.hbu.cn'
-          ..path = '/';
-        ioCookiesVpn.add(cookieVpn);
-
-        final cookieZhjw = io.Cookie(c.name, c.value)
-          ..domain = 'zhjw.hbu.cn'
-          ..path = '/';
-        ioCookiesZhjw.add(cookieZhjw);
-
-        final lower = c.name.toLowerCase();
-        if (lower == 'webvpn_user' ||
-            lower == 'username' ||
-            lower == 'user') {
-          nameFromCookie = Uri.decodeComponent(c.value);
-        }
-      }
-
-      if (ioCookiesVpn.isNotEmpty) {
-        await cookieJar.saveFromResponse(vpnUri, ioCookiesVpn);
-        await cookieJar.saveFromResponse(zhjwUri, ioCookiesZhjw);
-        if (activePageUri != null && activePageUri.host.contains('hbu.cn')) {
-          await cookieJar.saveFromResponse(activePageUri, ioCookiesVpn);
-        }
-      }
-
-      final finalUsername = (probedUsername != null && probedUsername.isNotEmpty)
-          ? probedUsername
-          : (nameFromCookie.isNotEmpty
-              ? nameFromCookie
-              : (_detectedUsername ?? '河大学子'));
-
-      // 启动免扰过渡保护期（防止返回主界面瞬时并发拉取网络波动误判）
-      WebVpnInterceptor.markAuthenticatedNow();
-
-      await ref.read(sessionControllerProvider.notifier).markAuthenticated(
-            username: finalUsername,
-          );
-
-      // 触发数据重新拉取，确保主界面即刻呈现最新课表、成绩与考试（限制等待3秒防止无网络阻塞退出）
-      try {
-        await Future.wait([
-          ref
-              .read(timetableControllerProvider.notifier)
-              .loadTimetable(forceRefresh: true),
-          ref
-              .read(gradesControllerProvider.notifier)
-              .loadGrades(forceRefresh: true),
-          ref.read(examControllerProvider.notifier).loadExams(forceRefresh: true),
-          ref.read(evaluationControllerProvider.notifier).loadEvaluations(),
-        ]).timeout(const Duration(seconds: 3));
-      } on Object catch (_) {
-        // 后台拉取超时或网络波动不阻塞页面关闭
-      }
-
-      final probedCourseCount = HbuUrpGateway.cachedProbedCourses?.length ?? 0;
-      final probedGradeCount = HbuUrpGateway.cachedProbedGrades?.length ?? 0;
-      final probedExamCount = HbuUrpGateway.cachedProbedExams?.length ?? 0;
-      var syncSummary = '教务会话已就绪';
-      if (probedCourseCount > 0) {
-        syncSummary = '已同步 $probedCourseCount 门课表';
-        if (probedGradeCount > 0) {
-          syncSummary += '、$probedGradeCount 门成绩';
-        }
-        if (probedExamCount > 0) {
-          syncSummary += '、$probedExamCount 场考试';
-        }
-      }
-
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('欢迎回来，$finalUsername！$syncSummary'),
-            backgroundColor: Theme.of(context).colorScheme.primary,
-          ),
-        );
-        Navigator.of(context).pop();
-      }
-    } finally {
-      if (mounted) {
-        setState(() {
-          _isSyncing = false;
-        });
-      }
-    }
-  }
-
-  /// 处理用户点击底部悬浮按钮操作
-  Future<void> _handleFloatingActionButtonTap() async {
-    if (_isSyncing) return;
-    if (_isPortalDetected && !_isUrpDetected) {
-      // 用户在 WebVPN 门户，点击浮钮辅助直达教务学生端
-      setState(() {
-        _statusHint = '正在为您跳转进入本科教务学生端...';
-      });
-      final zhjwUrl = WebVpnUrlRewriter.hbu().toWebVpn(
-        Uri.parse('http://zhjw.hbu.cn/student/courseSelect/thisSemesterCurriculum/index'),
+          return 'not_found';
+        })()
+        ''',
       );
-      await _controller?.loadRequest(zhjwUrl);
-    } else {
-      await _manualSyncAndComplete();
+      if (clicked.toString().contains('clicked')) {
+        _lastAutoClickedPortalKey = pageKey;
+      } else {
+        // React SPA 可能仍在异步请求 queryApp 接口，稍后再探测一次
+        _scheduleInspect(pageKey, delayMs: 900);
+      }
+    } on Exception {
+      // ignore
     }
   }
 
-  /// 用户点击悬浮按钮手动强制触发会话同步并返回主界面
-  Future<void> _manualSyncAndComplete() async {
-    if (_isSyncing) return;
-    setState(() {
-      _statusHint = '正在提取教务数据并同步...';
-    });
-    // 强制执行一次同源嗅探提取当前页面及系统的数据
-    await _performUrpProbe();
-    // 执行会话同步与持久化，关闭登录页返回主应用
-    await _syncSessionAndComplete(probedUsername: _detectedUsername);
+  Future<void> _refreshAppDataAndClose() async {
+    try {
+      await Future.wait([
+        ref
+            .read(timetableControllerProvider.notifier)
+            .loadTimetable(forceRefresh: true),
+        ref
+            .read(gradesControllerProvider.notifier)
+            .loadGrades(forceRefresh: true),
+        ref.read(examControllerProvider.notifier).loadExams(forceRefresh: true),
+        ref
+            .read(evaluationControllerProvider.notifier)
+            .loadEvaluations(forceRefresh: true),
+      ]).timeout(const Duration(seconds: 4));
+    } on Object catch (_) {
+      // 不阻塞登录页关闭，首页仍可持续加载
+    }
+
+    if (!mounted) return;
+    final session = ref.read(sessionControllerProvider);
+    final name = session.username ?? '河大学子';
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text('欢迎回来，$name！会话校验已通过'),
+        backgroundColor: Theme.of(context).colorScheme.primary,
+      ),
+    );
+    Navigator.of(context).pop();
   }
 
-  /// 刷新页面
-  Future<void> _refresh() async {
-    await _controller?.reload();
+  Future<void> _switchEntryMode(LoginEntryMode mode) async {
+    _lastAutoFilledKey = null;
+    _lastAutoClickedPortalKey = null;
+    _lastAutoClickedVpnKey = null;
+    ref.read(loginControllerProvider.notifier).setEntryMode(mode);
+    final target = ref.read(loginControllerProvider).initialUri;
+    await _controller?.loadRequest(target);
   }
 
-  /// 清除 WebView Cookie 并重置到登录页
-  Future<void> _resetCookies() async {
-    await _cookieManager.clearCookies();
-    await _controller?.loadRequest(Uri.parse(LoginPage.initialUrl));
+  Future<void> _resetWebViewCookies() async {
+    _lastAutoFilledKey = null;
+    _lastAutoClickedPortalKey = null;
+    _lastAutoClickedVpnKey = null;
+    await ref.read(webViewCookieBridgeProvider).clearAllCookies();
+    final target = ref.read(loginControllerProvider).initialUri;
+    await _controller?.loadRequest(target);
     if (mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('已清除 WebView 缓存与 Cookie')),
+        const SnackBar(content: Text('已彻底清除浏览器缓存与 Cookie')),
       );
+    }
+  }
+
+  Future<void> _handleManualVerifyTap() async {
+    final controller = _controller;
+    if (controller == null) return;
+    final currentUrl = await controller.currentUrl();
+    final uri = currentUrl != null ? Uri.tryParse(currentUrl) : null;
+
+    final state = ref.read(loginControllerProvider);
+    if (state.stage == AuthFlowStage.eportal) {
+      _lastAutoClickedPortalKey = null;
+      await _maybeClickPortalUrp(controller, currentUrl ?? 'eportal');
+      return;
+    }
+
+    final ok = await ref
+        .read(loginControllerProvider.notifier)
+        .finalizeLogin(activePageUri: uri);
+    if (ok && mounted) {
+      await _refreshAppDataAndClose();
     }
   }
 
   @override
   Widget build(BuildContext context) {
+    final loginState = ref.watch(loginControllerProvider);
     final scheme = Theme.of(context).colorScheme;
+
+    // 仅当文本控制器为空时从异步加载的安全存储同步一次预填值
+    if (_studentIdController.text.isEmpty &&
+        loginState.studentId.isNotEmpty) {
+      _studentIdController.text = loginState.studentId;
+    }
+    if (_passwordController.text.isEmpty && loginState.password.isNotEmpty) {
+      _passwordController.text = loginState.password;
+    }
 
     return Scaffold(
       appBar: AppBar(
         flexibleSpace: frostedFlexibleSpace(context),
-        title: const Text('WebVPN 登录'),
+        title: const Text('教务系统登录'),
         actions: [
           IconButton(
-            icon: const Icon(Icons.refresh),
-            tooltip: '刷新页面',
-            onPressed: _refresh,
+            icon: Icon(
+              _showCredentialCard
+                  ? Icons.expand_less_rounded
+                  : Icons.key_outlined,
+            ),
+            tooltip: _showCredentialCard ? '收起凭据预填栏' : '展开凭据预填栏',
+            onPressed: () {
+              setState(() {
+                _showCredentialCard = !_showCredentialCard;
+              });
+            },
           ),
-          IconButton(
-            icon: const Icon(Icons.cleaning_services_outlined),
-            tooltip: '清除 Cookie 重置',
-            onPressed: _resetCookies,
+          PopupMenuButton<String>(
+            tooltip: '入口与缓存选项',
+            onSelected: (value) {
+              if (value == 'entry_webvpn') {
+                unawaited(_switchEntryMode(LoginEntryMode.webVpnCas));
+              } else if (value == 'entry_eportal') {
+                unawaited(_switchEntryMode(LoginEntryMode.eportal));
+              } else if (value == 'refresh') {
+                unawaited(_controller?.reload());
+              } else if (value == 'clear_cookies') {
+                unawaited(_resetWebViewCookies());
+              }
+            },
+            itemBuilder: (context) => [
+              CheckedPopupMenuItem<String>(
+                value: 'entry_webvpn',
+                checked: loginState.entryMode == LoginEntryMode.webVpnCas,
+                child: const Text('校外 WebVPN 直登（推荐）'),
+              ),
+              CheckedPopupMenuItem<String>(
+                value: 'entry_eportal',
+                checked: loginState.entryMode == LoginEntryMode.eportal,
+                child: const Text('从融合门户进入（校园网/备选）'),
+              ),
+              const PopupMenuDivider(),
+              const PopupMenuItem<String>(
+                value: 'refresh',
+                child: Text('刷新当前页面'),
+              ),
+              const PopupMenuItem<String>(
+                value: 'clear_cookies',
+                child: Text('彻底清除浏览器 Cookie'),
+              ),
+            ],
           ),
         ],
         bottom: _isLoading
@@ -722,74 +606,79 @@ class _LoginPageState extends ConsumerState<LoginPage> {
       ),
       floatingActionButton: _controller != null
           ? FloatingActionButton.extended(
-              onPressed: _isSyncing ? null : _handleFloatingActionButtonTap,
+              onPressed: loginState.isBusy ? null : _handleManualVerifyTap,
               icon: Icon(
-                _isUrpDetected
+                loginState.stage == AuthFlowStage.urpReady
                     ? Icons.check_circle_rounded
-                    : (_isPortalDetected
+                    : (loginState.stage == AuthFlowStage.eportal
                         ? Icons.school_rounded
-                        : Icons.sync_rounded),
+                        : Icons.verified_user_outlined),
               ),
               label: Text(
-                _isUrpDetected
-                    ? '已就绪，立即同步并返回'
-                    : (_isPortalDetected
-                        ? '进入「本科教务学生端」 ➔'
-                        : '已进入教务系统？立即同步并返回'),
+                loginState.stage == AuthFlowStage.eportal
+                    ? '进入「教务系统学生端」'
+                    : (loginState.stage == AuthFlowStage.urpReady
+                        ? '立即校验并同步'
+                        : '已到教务首页？立即校验'),
               ),
-              backgroundColor: _isUrpDetected
-                  ? scheme.primary
-                  : (_isPortalDetected
-                      ? scheme.primaryContainer
-                      : scheme.secondaryContainer),
-              foregroundColor: _isUrpDetected
-                  ? scheme.onPrimary
-                  : (_isPortalDetected
-                      ? scheme.onPrimaryContainer
-                      : scheme.onSecondaryContainer),
             )
           : null,
       body: _controller != null
           ? Column(
               children: [
-                if (_statusHint != null)
-                  Container(
-                    width: double.infinity,
-                    color:
-                        scheme.surfaceContainerHighest.withValues(alpha: 0.85),
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 16,
-                      vertical: 8,
-                    ),
-                    child: Row(
-                      children: [
-                        Icon(
-                          _isPortalDetected
-                              ? Icons.info_outline_rounded
-                              : (_isUrpDetected
-                                  ? Icons.check_circle_outline_rounded
-                                  : Icons.vpn_key_outlined),
-                          size: 16,
-                          color: scheme.primary,
-                        ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: Text(
-                            _statusHint!,
-                            style: TextStyle(
-                              fontSize: 12,
-                              color: scheme.onSurfaceVariant,
-                            ),
+                _StageProgressHeader(
+                  stage: loginState.stage,
+                  statusHint: loginState.statusHint,
+                  errorMessage: loginState.errorMessage,
+                ),
+                if (_showCredentialCard &&
+                    (loginState.stage == AuthFlowStage.initial ||
+                        loginState.stage == AuthFlowStage.casPrimary ||
+                        loginState.stage == AuthFlowStage.webVpnGate))
+                  _CredentialAutofillCard(
+                    studentIdController: _studentIdController,
+                    passwordController: _passwordController,
+                    obscurePassword: _obscurePassword,
+                    rememberPassword: loginState.rememberPassword,
+                    onToggleObscure: () {
+                      setState(() {
+                        _obscurePassword = !_obscurePassword;
+                      });
+                    },
+                    onChangedStudentId: (v) {
+                      ref
+                          .read(loginControllerProvider.notifier)
+                          .updateDraftCredentials(studentId: v);
+                    },
+                    onChangedPassword: (v) {
+                      ref
+                          .read(loginControllerProvider.notifier)
+                          .updateDraftCredentials(password: v);
+                    },
+                    onChangedRemember: (v) {
+                      ref
+                          .read(loginControllerProvider.notifier)
+                          .updateDraftCredentials(rememberPassword: v);
+                    },
+                    onTapAutofill: () {
+                      final ctrl = _controller;
+                      if (ctrl != null) {
+                        unawaited(
+                          _fillCasInputs(
+                            ctrl,
+                            studentId: _studentIdController.text.trim(),
+                            password: _passwordController.text,
+                            checkRemember: loginState.rememberPassword,
                           ),
-                        ),
-                      ],
-                    ),
+                        );
+                      }
+                    },
                   ),
                 Expanded(
                   child: Stack(
                     children: [
                       WebViewWidget(controller: _controller!),
-                      if (_isSyncing)
+                      if (loginState.isBusy)
                         ColoredBox(
                           color: Colors.black45,
                           child: Center(
@@ -804,7 +693,7 @@ class _LoginPageState extends ConsumerState<LoginPage> {
                                   children: [
                                     const CircularProgressIndicator(),
                                     const SizedBox(width: 16),
-                                    Text(_statusHint ?? '正在处理...'),
+                                    Text(loginState.statusHint),
                                   ],
                                 ),
                               ),
@@ -820,7 +709,6 @@ class _LoginPageState extends ConsumerState<LoginPage> {
     );
   }
 
-  /// 当运行在不支持原生 WebView 平台时的兜底界面
   Widget _buildFallbackView(ColorScheme scheme) {
     return Center(
       child: Padding(
@@ -835,33 +723,237 @@ class _LoginPageState extends ConsumerState<LoginPage> {
             ),
             const SizedBox(height: 16),
             Text(
-              '当前环境未启用原生 WebView',
+              '当前平台未启用原生 WebView',
               style: Theme.of(context).textTheme.titleLarge,
             ),
             const SizedBox(height: 8),
             Text(
-              'WebVPN 登录依赖 Android 原生 WebView 进行官方统一认证并提取 Cookie。请在 Android 真机或模拟器上运行。',
+              '河北大学 CAS 图形算术码与二次短信验证依赖 Android 原生 WebView 承载。请在 Android 真机或模拟器上运行登录流程。',
               textAlign: TextAlign.center,
               style: Theme.of(context)
                   .textTheme
                   .bodyMedium
                   ?.copyWith(color: scheme.onSurfaceVariant),
             ),
-            const SizedBox(height: 24),
-            FilledButton.tonal(
-              onPressed: () async {
-                // 模拟开发环境调试快捷登录
-                await ref
-                    .read(sessionControllerProvider.notifier)
-                    .markAuthenticated(username: '测试学号 20240101');
-                if (mounted) {
-                  Navigator.of(context).pop();
-                }
-              },
-              child: const Text('模拟登录完成（仅限测试环境）'),
-            ),
           ],
         ),
+      ),
+    );
+  }
+}
+
+class _StageProgressHeader extends StatelessWidget {
+  const _StageProgressHeader({
+    required this.stage,
+    required this.statusHint,
+    this.errorMessage,
+  });
+
+  final AuthFlowStage stage;
+  final String statusHint;
+  final String? errorMessage;
+
+  int get _activeStep {
+    switch (stage) {
+      case AuthFlowStage.initial:
+      case AuthFlowStage.casPrimary:
+        return 0;
+      case AuthFlowStage.eportal:
+      case AuthFlowStage.webVpnGate:
+        return 1;
+      case AuthFlowStage.casMfaSms:
+        return 2;
+      case AuthFlowStage.urpReady:
+      case AuthFlowStage.verifying:
+      case AuthFlowStage.completed:
+        return 3;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    const labels = ['统一认证', '门户/网关', '安全验证', '教务同步'];
+    final activeIdx = _activeStep;
+
+    return Container(
+      width: double.infinity,
+      color: scheme.surfaceContainerHighest.withValues(alpha: 0.7),
+      padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              for (var i = 0; i < labels.length; i++) ...[
+                Expanded(
+                  child: Column(
+                    children: [
+                      Container(
+                        height: 3,
+                        decoration: BoxDecoration(
+                          color: i <= activeIdx
+                              ? scheme.primary
+                              : scheme.outlineVariant,
+                          borderRadius: BorderRadius.circular(2),
+                        ),
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        labels[i],
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 10,
+                          fontWeight: i == activeIdx
+                              ? FontWeight.w600
+                              : FontWeight.normal,
+                          color: i <= activeIdx
+                              ? scheme.primary
+                              : scheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                if (i < labels.length - 1) const SizedBox(width: 6),
+              ],
+            ],
+          ),
+          const SizedBox(height: 6),
+          Row(
+            children: [
+              Icon(
+                errorMessage != null
+                    ? Icons.error_outline_rounded
+                    : (stage == AuthFlowStage.casMfaSms
+                        ? Icons.sms_outlined
+                        : Icons.info_outline_rounded),
+                size: 15,
+                color: errorMessage != null ? scheme.error : scheme.primary,
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  errorMessage ?? statusHint,
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: errorMessage != null
+                        ? scheme.error
+                        : scheme.onSurfaceVariant,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _CredentialAutofillCard extends StatelessWidget {
+  const _CredentialAutofillCard({
+    required this.studentIdController,
+    required this.passwordController,
+    required this.obscurePassword,
+    required this.rememberPassword,
+    required this.onToggleObscure,
+    required this.onChangedStudentId,
+    required this.onChangedPassword,
+    required this.onChangedRemember,
+    required this.onTapAutofill,
+  });
+
+  final TextEditingController studentIdController;
+  final TextEditingController passwordController;
+  final bool obscurePassword;
+  final bool rememberPassword;
+  final VoidCallback onToggleObscure;
+  final ValueChanged<String> onChangedStudentId;
+  final ValueChanged<String> onChangedPassword;
+  final ValueChanged<bool> onChangedRemember;
+  final VoidCallback onTapAutofill;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+
+    return Container(
+      width: double.infinity,
+      decoration: BoxDecoration(
+        color: scheme.surfaceContainerLow,
+        border: Border(
+          bottom: BorderSide(
+            color: scheme.outlineVariant.withValues(alpha: 0.5),
+          ),
+        ),
+      ),
+      padding: const EdgeInsets.fromLTRB(12, 8, 12, 6),
+      child: Column(
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: TextField(
+                  controller: studentIdController,
+                  onChanged: onChangedStudentId,
+                  keyboardType: TextInputType.number,
+                  decoration: const InputDecoration(
+                    isDense: true,
+                    labelText: '学号',
+                    border: OutlineInputBorder(),
+                    contentPadding:
+                        EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: TextField(
+                  controller: passwordController,
+                  onChanged: onChangedPassword,
+                  obscureText: obscurePassword,
+                  decoration: InputDecoration(
+                    isDense: true,
+                    labelText: 'CAS 密码',
+                    border: const OutlineInputBorder(),
+                    contentPadding:
+                        const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                    suffixIcon: IconButton(
+                      iconSize: 18,
+                      onPressed: onToggleObscure,
+                      icon: Icon(
+                        obscurePassword
+                            ? Icons.visibility_outlined
+                            : Icons.visibility_off_outlined,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+          Row(
+            children: [
+              Checkbox(
+                value: rememberPassword,
+                visualDensity: VisualDensity.compact,
+                onChanged: (v) => onChangedRemember(v ?? false),
+              ),
+              const Text(
+                '加密记住学号密码（本地 Keystore）',
+                style: TextStyle(fontSize: 12),
+              ),
+              const Spacer(),
+              TextButton.icon(
+                onPressed: onTapAutofill,
+                icon: const Icon(Icons.auto_fix_high_rounded, size: 16),
+                label: const Text('填入页面'),
+              ),
+            ],
+          ),
+        ],
       ),
     );
   }

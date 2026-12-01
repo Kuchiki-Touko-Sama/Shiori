@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shiori/core/calculator/gpa_calculator.dart';
+import 'package:shiori/core/session/session_manager.dart';
 import 'package:shiori/data/gateway/hbu_urp_gateway.dart';
 import 'package:shiori/data/models/grade.dart';
 
@@ -108,13 +109,22 @@ class GradesState {
 class GradesController extends Notifier<GradesState> {
   @override
   GradesState build() {
+    ref.listen(sessionControllerProvider, (prev, next) {
+      if (prev?.status != AuthStatus.authenticated &&
+          next.status == AuthStatus.authenticated) {
+        unawaited(loadGrades(forceRefresh: true));
+      }
+    });
     unawaited(Future.microtask(loadGrades));
     return const GradesState();
   }
 
   /// 加载历年成绩
   Future<void> loadGrades({bool forceRefresh = false}) async {
-    final cached = HbuUrpGateway.cachedProbedGrades;
+    if (forceRefresh) {
+      HbuUrpGateway.clearProbedGrades();
+    }
+    final cached = forceRefresh ? null : HbuUrpGateway.cachedProbedGrades;
     if (cached != null && cached.isNotEmpty) {
       state = state.copyWith(
         allGrades: cached,

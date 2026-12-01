@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:intl/intl.dart';
 import 'package:shiori/core/session/session_manager.dart';
+import 'package:shiori/core/storage/secret_store.dart';
 import 'package:shiori/core/updater/update_checker.dart';
 import 'package:shiori/features/settings/widgets/theme_settings_section.dart';
 import 'package:shiori/shared/widgets/frosted_app_bar.dart';
@@ -26,6 +27,8 @@ class SettingsPage extends ConsumerWidget {
         padding: const EdgeInsets.fromLTRB(16, 8, 16, 96),
         children: [
           _AccountCard(session: session),
+          const SizedBox(height: 8),
+          const _CredentialStatusCard(),
           const SizedBox(height: 8),
           const _AcademicToolsCard(),
           const SizedBox(height: 8),
@@ -80,31 +83,47 @@ class _AccountCard extends ConsumerWidget {
   final SessionState session;
 
   Future<void> _confirmLogout(BuildContext context, WidgetRef ref) async {
-    final confirmed = await showDialog<bool>(
+    final action = await showDialog<String>(
       context: context,
       builder: (context) => AlertDialog(
         title: const Text('退出登录'),
-        content: const Text('确定要退出当前账号吗？已缓存的数据仍可在本地查看。'),
+        content: const Text(
+          '· 普通退出：清理业务会话 Cookie，保留已记住的学号密码与 CAS 设备信任（减少下次短信验证）；\n'
+          '· 切换账号：彻底清空浏览器 Cookie、信任设备及全部本地凭据。',
+        ),
         actions: [
           TextButton(
-            onPressed: () => Navigator.of(context).pop(false),
+            onPressed: () => Navigator.of(context).pop(),
             child: const Text('取消'),
           ),
+          TextButton(
+            onPressed: () => Navigator.of(context).pop('switch'),
+            child: Text(
+              '切换账号（彻底清除）',
+              style: TextStyle(color: Theme.of(context).colorScheme.error),
+            ),
+          ),
           FilledButton(
-            onPressed: () => Navigator.of(context).pop(true),
-            child: const Text('退出'),
+            onPressed: () => Navigator.of(context).pop('normal'),
+            child: const Text('退出登录'),
           ),
         ],
       ),
     );
 
-    if (confirmed ?? false) {
-      await ref.read(sessionControllerProvider.notifier).logout();
-      if (context.mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('已退出登录')),
-        );
-      }
+    if (action == null) return;
+    final switchAccount = action == 'switch';
+    await ref
+        .read(sessionControllerProvider.notifier)
+        .logout(switchAccount: switchAccount);
+    if (context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            switchAccount ? '已彻底清除所有账号凭据与浏览器缓存' : '已退出业务会话',
+          ),
+        ),
+      );
     }
   }
 
@@ -112,10 +131,50 @@ class _AccountCard extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final scheme = Theme.of(context).colorScheme;
 
+    if (session.status == AuthStatus.checking) {
+      return Card(
+        child: Padding(
+          padding: const EdgeInsets.all(16),
+          child: Row(
+            children: [
+              const SizedBox(
+                width: 24,
+                height: 24,
+                child: CircularProgressIndicator(strokeWidth: 2.5),
+              ),
+              const SizedBox(width: 14),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      session.username ?? '正在核验教务会话',
+                      style: Theme.of(context).textTheme.titleMedium,
+                    ),
+                    Text(
+                      '正在实时探测教务系统登录状态...',
+                      style: Theme.of(context)
+                          .textTheme
+                          .bodySmall
+                          ?.copyWith(color: scheme.onSurfaceVariant),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
     if (session.isAuthenticated) {
       final loginTimeStr = session.lastLoginTime != null
           ? DateFormat('MM-dd HH:mm').format(session.lastLoginTime!)
           : '刚刚';
+      final idPrefix =
+          (session.studentId != null && session.studentId!.isNotEmpty)
+              ? '学号 ${session.studentId} · '
+              : '';
 
       return Card(
         child: Padding(
@@ -137,7 +196,7 @@ class _AccountCard extends ConsumerWidget {
                       style: Theme.of(context).textTheme.titleMedium,
                     ),
                     Text(
-                      '会话有效 · $loginTimeStr 登录',
+                      '$idPrefix会话已核验 · $loginTimeStr 登录',
                       style: Theme.of(context)
                           .textTheme
                           .bodySmall
@@ -149,6 +208,53 @@ class _AccountCard extends ConsumerWidget {
               OutlinedButton(
                 onPressed: () => _confirmLogout(context, ref),
                 child: const Text('退出'),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    if (session.isOfflineCached) {
+      return Card(
+        color: scheme.secondaryContainer.withValues(alpha: 0.45),
+        child: Padding(
+          padding: const EdgeInsets.all(16),
+          child: Row(
+            children: [
+              CircleAvatar(
+                backgroundColor: scheme.secondary,
+                foregroundColor: scheme.onSecondary,
+                child: const Icon(Icons.cloud_off_rounded),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '${session.username ?? '河大学子'}（离线缓存）',
+                      style: Theme.of(context).textTheme.titleMedium,
+                    ),
+                    Text(
+                      '当前网络不可达，点击重试探活或重新登录',
+                      style: Theme.of(context)
+                          .textTheme
+                          .bodySmall
+                          ?.copyWith(color: scheme.onSurfaceVariant),
+                    ),
+                  ],
+                ),
+              ),
+              TextButton(
+                onPressed: () {
+                  unawaited(
+                    ref
+                        .read(sessionControllerProvider.notifier)
+                        .checkInitialSession(),
+                  );
+                },
+                child: const Text('重连'),
               ),
             ],
           ),
@@ -178,7 +284,7 @@ class _AccountCard extends ConsumerWidget {
                       style: Theme.of(context).textTheme.titleMedium,
                     ),
                     Text(
-                      '请重新登录以同步最新课表与成绩',
+                      '请重新登录以同步最新课表与成绩（已保留设备信任）',
                       style: Theme.of(context)
                           .textTheme
                           .bodySmall
@@ -232,6 +338,73 @@ class _AccountCard extends ConsumerWidget {
             ),
           ],
         ),
+      ),
+    );
+  }
+}
+
+class _CredentialStatusCard extends ConsumerStatefulWidget {
+  const _CredentialStatusCard();
+
+  @override
+  ConsumerState<_CredentialStatusCard> createState() =>
+      _CredentialStatusCardState();
+}
+
+class _CredentialStatusCardState extends ConsumerState<_CredentialStatusCard> {
+  UserCredentials? _creds;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_load());
+  }
+
+  Future<void> _load() async {
+    final creds = await ref.read(secretStoreProvider).readCredentials();
+    if (mounted) {
+      setState(() {
+        _creds = creds;
+      });
+    }
+  }
+
+  Future<void> _clearSavedPassword() async {
+    await ref.read(secretStoreProvider).clearPasswordOnly();
+    await _load();
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('已清除加密保存的 CAS 密码')),
+      );
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    ref.listen(sessionControllerProvider, (prev, next) {
+      if (prev?.status != next.status || prev?.studentId != next.studentId) {
+        unawaited(_load());
+      }
+    });
+
+    final creds = _creds;
+    final hasSaved = creds?.hasCredentials ?? false;
+
+    return Card(
+      child: ListTile(
+        leading: const Icon(Icons.verified_user_outlined),
+        title: const Text('本地凭据与设备信任'),
+        subtitle: Text(
+          hasSaved
+              ? '已加密保存学号 ${creds!.username} 与 CAS 密码，重登可自动预填'
+              : '未保存密码（可随时在登录页勾选加密保存）',
+        ),
+        trailing: hasSaved
+            ? TextButton(
+                onPressed: _clearSavedPassword,
+                child: const Text('清除密码'),
+              )
+            : null,
       ),
     );
   }

@@ -11,10 +11,10 @@ import 'package:shiori/core/transport/webvpn_url.dart';
 /// 具备能力：
 /// 1. 自动挂载持久化 Cookie 管理器（[CookieManager]）；
 /// 2. 自动挂载 WebVPN 改写与会话过期检测拦截器（[WebVpnInterceptor]）；
-/// 3. 统一移动端浏览器 User-Agent，保障教务系统兼容。
+/// 3. 统一移动端浏览器 User-Agent，保障教务系统与 CAS 兼容；
+/// 4. 通过按需读取 `networkMode` 避免认证状态切换时反复销毁重建 [Dio]。
 final dioClientProvider = Provider<Dio>((ref) {
   final cookieJar = ref.watch(cookieJarProvider);
-  final session = ref.watch(sessionControllerProvider);
 
   final dio = Dio(
     BaseOptions(
@@ -34,11 +34,12 @@ final dioClientProvider = Provider<Dio>((ref) {
 
   dio.interceptors.addAll([
     // 1. WebVpnInterceptor 必须先于 CookieManager 执行：
-    // 校外模式下先将目标 URL（如 http://zhjw.hbu.cn/...）改写为网关代理 URL（https://v.hbu.cn/http/...）；
+    // 校外模式下先将目标 URL（如 https://zhjw.hbu.cn/...）改写为网关代理 URL（https://v.hbu.cn/https/...）；
     // 使得后置的 CookieManager 能够精准以目标域名 v.hbu.cn 提取并注入网瑞达网关鉴权 Cookie。
     WebVpnInterceptor(
       rewriter: WebVpnUrlRewriter.hbu(),
-      isWebVpnMode: () => session.networkMode == NetworkMode.webVpn,
+      isWebVpnMode: () =>
+          ref.read(sessionControllerProvider).networkMode == NetworkMode.webVpn,
       onSessionExpired: () {
         ref.read(sessionControllerProvider.notifier).markExpired();
       },

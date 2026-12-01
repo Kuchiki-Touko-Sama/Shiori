@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shiori/core/network/webvpn_interceptor.dart';
@@ -143,6 +145,56 @@ void main() {
         options.path,
         'https://v.hbu.cn/http/$customSeg/student/courseSelect',
       );
+    });
+
+    test('重定向至 cas.hbu.edu.cn/lyuapServer/login 触发 onSessionExpired', () {
+      var expiredTriggered = false;
+      final interceptor = WebVpnInterceptor(
+        rewriter: rewriter,
+        isWebVpnMode: () => false,
+        onSessionExpired: () => expiredTriggered = true,
+      );
+
+      final response = Response<dynamic>(
+        requestOptions: RequestOptions(
+          path: 'https://cas.hbu.edu.cn/lyuapServer/login?service=https://eportal.hbu.edu.cn/shiro-cas',
+        ),
+        data: '<html>统一身份认证</html>',
+      );
+
+      interceptor.onResponse(response, ResponseInterceptorHandler());
+      expect(expiredTriggered, isTrue);
+    });
+
+    test('WebVPN 代理下的 CAS 响应与字节流(List<int>) CAS 表单均触发过期检测', () {
+      var count = 0;
+      final interceptor = WebVpnInterceptor(
+        rewriter: rewriter,
+        isWebVpnMode: () => true,
+        onSessionExpired: () => count++,
+      );
+
+      final proxiedCasResp = Response<dynamic>(
+        requestOptions: RequestOptions(
+          path:
+              'https://v.hbu.cn/https/77726476706e69737468656265737421f3f652d22f327d1e7b0c9ce29b5b/lyuapServer/login',
+        ),
+        data: utf8.encode('<html>统一身份认证 请输入算术答案</html>'),
+      );
+
+      interceptor.onResponse(proxiedCasResp, ResponseInterceptorHandler());
+      expect(count, 1);
+
+      // 探活请求携带 skipExpiredCallbackKey 时不重复触发全局回调
+      final probeResp = Response<dynamic>(
+        requestOptions: RequestOptions(
+          path: 'https://v.hbu.cn/login',
+          extra: const {WebVpnInterceptor.skipExpiredCallbackKey: true},
+        ),
+        data: utf8.encode('<html>WEBVPN资源访问系统</html>'),
+      );
+      interceptor.onResponse(probeResp, ResponseInterceptorHandler());
+      expect(count, 1);
     });
   });
 }

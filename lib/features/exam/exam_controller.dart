@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:shiori/core/session/session_manager.dart';
 import 'package:shiori/data/gateway/hbu_urp_gateway.dart';
 import 'package:shiori/data/models/exam.dart';
 
@@ -45,13 +46,22 @@ class ExamState {
 class ExamController extends Notifier<ExamState> {
   @override
   ExamState build() {
+    ref.listen(sessionControllerProvider, (prev, next) {
+      if (prev?.status != AuthStatus.authenticated &&
+          next.status == AuthStatus.authenticated) {
+        unawaited(loadExams(forceRefresh: true));
+      }
+    });
     unawaited(Future.microtask(loadExams));
     return const ExamState();
   }
 
   /// 加载考试数据
   Future<void> loadExams({bool forceRefresh = false}) async {
-    final cached = HbuUrpGateway.cachedProbedExams;
+    if (forceRefresh) {
+      HbuUrpGateway.clearProbedExams();
+    }
+    final cached = forceRefresh ? null : HbuUrpGateway.cachedProbedExams;
     if (cached != null) {
       state = state.copyWith(
         exams: cached,

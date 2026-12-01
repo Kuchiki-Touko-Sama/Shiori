@@ -1,6 +1,9 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:shiori/core/storage/secret_store.dart';
+import 'package:shiori/core/storage/shared_preferences_provider.dart';
 import 'package:shiori/data/gateway/edu_gateway.dart';
 import 'package:shiori/data/gateway/hbu_urp_gateway.dart';
 import 'package:shiori/data/models/course.dart';
@@ -64,11 +67,15 @@ class TestEvaluationGateway implements EduSystemGateway {
 
 void main() {
   testWidgets('EvaluationPage 展示概况与待评教列表，并支持一键好评', (tester) async {
+    SharedPreferences.setMockInitialValues(<String, Object>{});
+    final prefs = await SharedPreferences.getInstance();
     final gateway = TestEvaluationGateway();
 
     await tester.pumpWidget(
       ProviderScope(
         overrides: [
+          sharedPreferencesProvider.overrideWithValue(prefs),
+          secretStoreProvider.overrideWithValue(InMemorySecretStore()),
           hbuUrpGatewayProvider.overrideWithValue(gateway),
         ],
         child: const MaterialApp(

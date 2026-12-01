@@ -2,6 +2,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shiori/core/calendar/ics_exporter.dart';
+import 'package:shiori/core/calendar/semester_week.dart';
 import 'package:shiori/data/models/course.dart';
 import 'package:shiori/features/timetable/timetable_controller.dart';
 import 'package:shiori/shared/widgets/frosted_app_bar.dart';
@@ -20,7 +21,12 @@ class TimetablePage extends ConsumerWidget {
         flexibleSpace: frostedFlexibleSpace(context),
         title: InkWell(
           borderRadius: BorderRadius.circular(8),
-          onTap: () => _showWeekPicker(context, ref, state.currentWeek),
+          onTap: () => _showWeekPicker(
+            context,
+            ref,
+            currentWeek: state.currentWeek,
+            actualWeek: state.actualWeek,
+          ),
           child: Padding(
             padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
             child: Row(
@@ -38,17 +44,21 @@ class TimetablePage extends ConsumerWidget {
         actions: [
           IconButton(
             icon: const Icon(Icons.today_outlined),
-            tooltip: '回到第 1 周',
+            tooltip: '回到本周（第 ${state.actualWeek} 周）',
             onPressed: () {
               ref
                   .read(timetableControllerProvider.notifier)
-                  .setCurrentWeek(1);
+                  .jumpToCurrentWeek();
             },
           ),
           IconButton(
             icon: const Icon(Icons.calendar_month_outlined),
             tooltip: '导出为 .ics 日历',
-            onPressed: () => _showExportIcsDialog(context, state.courses),
+            onPressed: () => _showExportIcsDialog(
+              context,
+              state.courses,
+              state.semesterStartDate,
+            ),
           ),
           IconButton(
             icon: const Icon(Icons.refresh),
@@ -94,46 +104,67 @@ class TimetablePage extends ConsumerWidget {
 
   void _showWeekPicker(
     BuildContext context,
-    WidgetRef ref,
-    int currentWeek,
-  ) {
+    WidgetRef ref, {
+    required int currentWeek,
+    required int actualWeek,
+  }) {
     unawaited(
       showModalBottomSheet<void>(
         context: context,
+        useRootNavigator: true,
         showDragHandle: true,
+        isScrollControlled: true,
         builder: (context) {
-          return Padding(
-            padding: const EdgeInsets.fromLTRB(16, 0, 16, 24),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  '选择查看周次',
-                  style: Theme.of(context).textTheme.titleMedium,
-                ),
-                const SizedBox(height: 16),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  children: List.generate(20, (index) {
-                    final week = index + 1;
-                    final isSelected = week == currentWeek;
-                    return ChoiceChip(
-                      label: Text('第$week周'),
-                      selected: isSelected,
-                      onSelected: (selected) {
-                        if (selected) {
+          return SafeArea(
+            top: false,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 24),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Text(
+                        '选择查看周次',
+                        style: Theme.of(context).textTheme.titleMedium,
+                      ),
+                      const Spacer(),
+                      TextButton(
+                        onPressed: () {
                           ref
                               .read(timetableControllerProvider.notifier)
-                              .setCurrentWeek(week);
+                              .jumpToCurrentWeek();
                           Navigator.of(context).pop();
-                        }
-                      },
-                    );
-                  }),
-                ),
-              ],
+                        },
+                        child: Text('回到本周（第$actualWeek周）'),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: List.generate(20, (index) {
+                      final week = index + 1;
+                      final isSelected = week == currentWeek;
+                      final isActual = week == actualWeek;
+                      return ChoiceChip(
+                        label: Text(isActual ? '第$week周(本周)' : '第$week周'),
+                        selected: isSelected,
+                        onSelected: (selected) {
+                          if (selected) {
+                            ref
+                                .read(timetableControllerProvider.notifier)
+                                .setCurrentWeek(week);
+                            Navigator.of(context).pop();
+                          }
+                        },
+                      );
+                    }),
+                  ),
+                ],
+              ),
             ),
           );
         },
@@ -141,14 +172,20 @@ class TimetablePage extends ConsumerWidget {
     );
   }
 
-  void _showExportIcsDialog(BuildContext context, List<Course> courses) {
-    // 假设本学期第一周周一为 2026 年 9 月 1 日
-    final semesterStart = DateTime(2026, 9);
+  void _showExportIcsDialog(
+    BuildContext context,
+    List<Course> courses,
+    DateTime? semesterStartDate,
+  ) {
+    final semesterStart =
+        semesterStartDate ?? SemesterWeekHelper.defaultFall2026Monday;
     const exporter = IcsExporter();
     final icsContent = exporter.export(
       courses: courses,
       semesterStartDate: semesterStart,
     );
+    final startLabel =
+        '${semesterStart.year}-${semesterStart.month.toString().padLeft(2, '0')}-${semesterStart.day.toString().padLeft(2, '0')}';
 
     unawaited(
       showDialog<void>(
@@ -175,7 +212,7 @@ class TimetablePage extends ConsumerWidget {
                 borderRadius: BorderRadius.circular(6),
               ),
               child: Text(
-                '第一周周一：2026-09-01\n总计事件字符：${icsContent.length} 字节',
+                '第一周周一：$startLabel\n总计事件字符：${icsContent.length} 字节',
                 style: Theme.of(context).textTheme.labelSmall,
               ),
             ),
@@ -404,72 +441,77 @@ class _TimetableGrid extends StatelessWidget {
     unawaited(
       showModalBottomSheet<void>(
         context: context,
+        useRootNavigator: true,
         showDragHandle: true,
+        isScrollControlled: true,
         builder: (context) {
-          return Padding(
-            padding: const EdgeInsets.fromLTRB(20, 0, 20, 24),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  children: [
-                    Container(
-                      width: 12,
-                      height: 12,
-                      decoration: BoxDecoration(
-                        color: _palette[course.colorIndex % _palette.length],
-                        shape: BoxShape.circle,
+          return SafeArea(
+            top: false,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(20, 0, 20, 24),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Container(
+                        width: 12,
+                        height: 12,
+                        decoration: BoxDecoration(
+                          color: _palette[course.colorIndex % _palette.length],
+                          shape: BoxShape.circle,
+                        ),
                       ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          course.name,
+                          style: Theme.of(context).textTheme.titleLarge,
+                        ),
+                      ),
+                      if (course.credit > 0)
+                        Chip(
+                          label: Text('${course.credit} 学分'),
+                          visualDensity: VisualDensity.compact,
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 16),
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    leading: const Icon(Icons.person_outline),
+                    title: const Text('授课教师'),
+                    subtitle: Text(
+                      course.teacher.isNotEmpty ? course.teacher : '待定',
                     ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        course.name,
-                        style: Theme.of(context).textTheme.titleLarge,
-                      ),
+                  ),
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    leading: const Icon(Icons.room_outlined),
+                    title: const Text('上课地点'),
+                    subtitle: Text(
+                      course.classroom.isNotEmpty ? course.classroom : '未知地点',
                     ),
-                    if (course.credit > 0)
-                      Chip(
-                        label: Text('${course.credit} 学分'),
-                        visualDensity: VisualDensity.compact,
-                      ),
-                  ],
-                ),
-                const SizedBox(height: 16),
-                ListTile(
-                  contentPadding: EdgeInsets.zero,
-                  leading: const Icon(Icons.person_outline),
-                  title: const Text('授课教师'),
-                  subtitle: Text(
-                    course.teacher.isNotEmpty ? course.teacher : '待定',
                   ),
-                ),
-                ListTile(
-                  contentPadding: EdgeInsets.zero,
-                  leading: const Icon(Icons.room_outlined),
-                  title: const Text('上课地点'),
-                  subtitle: Text(
-                    course.classroom.isNotEmpty ? course.classroom : '未知地点',
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    leading: const Icon(Icons.schedule),
+                    title: const Text('节次时间'),
+                    subtitle: Text(
+                      '周${_WeekHeader._weekDays[course.dayOfWeek - 1]} 第${course.startPeriod}-${course.endPeriod}节',
+                    ),
                   ),
-                ),
-                ListTile(
-                  contentPadding: EdgeInsets.zero,
-                  leading: const Icon(Icons.schedule),
-                  title: const Text('节次时间'),
-                  subtitle: Text(
-                    '周${_WeekHeader._weekDays[course.dayOfWeek - 1]} 第${course.startPeriod}-${course.endPeriod}节',
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    leading: const Icon(Icons.date_range_outlined),
+                    title: const Text('周次范围'),
+                    subtitle: Text(
+                      '${course.weeks.map((w) => '$w').join(', ')} 周',
+                    ),
                   ),
-                ),
-                ListTile(
-                  contentPadding: EdgeInsets.zero,
-                  leading: const Icon(Icons.date_range_outlined),
-                  title: const Text('周次范围'),
-                  subtitle: Text(
-                    '${course.weeks.map((w) => '$w').join(', ')} 周',
-                  ),
-                ),
-              ],
+                ],
+              ),
             ),
           );
         },

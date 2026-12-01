@@ -1,4 +1,5 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:shiori/core/transport/webvpn_url.dart';
 
 void main() {
@@ -127,6 +128,41 @@ void main() {
       expect(
         () => rewriter.toOrdinary(Uri.parse('https://v.hbu.cn/login')),
         throwsFormatException,
+      );
+    });
+  });
+
+  group('动态捕获与持久化协议段验证', () {
+    setUp(WebVpnUrlRewriter.clearValidatedSegments);
+
+    test('registerFromWebVpnUri 捕获 https://zhjw.hbu.cn 并跨重启持久化', () async {
+      SharedPreferences.setMockInitialValues(<String, Object>{});
+      final prefs = await SharedPreferences.getInstance();
+      WebVpnUrlRewriter.bindPreferences(prefs);
+
+      const liveUrp =
+          'https://v.hbu.cn/https/77726476706e69737468656265737421eaff4b8b69386a45300b87/index';
+      final ordinary = WebVpnUrlRewriter.registerFromWebVpnUri(
+        Uri.parse(liveUrp),
+      );
+      expect(ordinary?.toString(), 'https://zhjw.hbu.cn/index');
+
+      // 模拟冷启动：先清内存，再通过 bindPreferences 恢复
+      WebVpnUrlRewriter.clearValidatedSegments();
+      expect(WebVpnUrlRewriter.getValidatedTarget('zhjw.hbu.cn'), isNull);
+
+      WebVpnUrlRewriter.bindPreferences(prefs);
+      final restored = WebVpnUrlRewriter.getValidatedTarget('zhjw.hbu.cn');
+      expect(restored, isNotNull);
+      expect(restored!.schemeOverride, 'https');
+
+      // 即使调用方传 http://zhjw.hbu.cn 也会自动按实测 https 改写
+      final rewritten = WebVpnUrlRewriter.hbu().toWebVpn(
+        Uri.parse('http://zhjw.hbu.cn/student/examinationManagement/examPlan/index'),
+      );
+      expect(
+        rewritten.toString(),
+        'https://v.hbu.cn/https/77726476706e69737468656265737421eaff4b8b69386a45300b87/student/examinationManagement/examPlan/index',
       );
     });
   });

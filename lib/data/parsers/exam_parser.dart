@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'package:html/dom.dart';
 import 'package:html/parser.dart' as html_parser;
 import 'package:shiori/data/models/exam.dart';
 
@@ -6,7 +7,7 @@ import 'package:shiori/data/models/exam.dart';
 class ExamParser {
   const ExamParser();
 
-  /// 解析考试安排（支持 JSON 与 HTML）
+  /// 解析考试安排（支持 JSON、URP 时间轴卡片与传统 HTML 表格）
   List<ExamItem> parse(String content) {
     final trimmed = content.trim();
     if (trimmed.isEmpty) return <ExamItem>[];
@@ -22,11 +23,27 @@ class ExamParser {
 
     final document = html_parser.parse(trimmed);
     final exams = <ExamItem>[];
+    final seenIds = <String>{};
 
+    void addExam(ExamItem item) {
+      if (seenIds.add(item.id)) {
+        exams.add(item);
+      }
+    }
+
+    // 1. 解析新版 URP「考试时间轴」卡片结构（.timeline-item / .widget-box）
+    _parseTimelineCards(document).forEach(addExam);
+
+    // 2. 兜底解析文本块格式时间轴（防止无特定 class 时漏解析）
+    if (exams.isEmpty) {
+      _parseTimelineTextFallback(document.body?.text ?? '').forEach(addExam);
+    }
+
+    // 3. 解析传统 HTML 表格（与时间轴去重合并）
     final rows = document.querySelectorAll('table tr');
     for (final row in rows) {
       final cells = row.querySelectorAll('td');
-      // 考试表通常有 5 列以上
+      // 考试表通常有 4 列以上
       if (cells.length < 4) continue;
 
       final rowText = row.text;
@@ -74,21 +91,13 @@ class ExamParser {
       }
 
       if (courseName.isNotEmpty && examTimeStr.isNotEmpty) {
-        final parsedDate = _parseExamDateTime(examTimeStr);
-        final datePart = parsedDate != null
-            ? '${parsedDate.year}-${parsedDate.month.toString().padLeft(2, '0')}-${parsedDate.day.toString().padLeft(2, '0')}'
-            : examTimeStr;
-
-        exams.add(
-          ExamItem(
-            id: '${courseName}_$examTimeStr',
+        addExam(
+          _buildExamItem(
             courseName: courseName,
-            examDate: datePart,
-            examTime: examTimeStr,
+            examTimeStr: examTimeStr,
             location: location,
             seatNumber: seatNumber,
             examType: examType,
-            parsedDateTime: parsedDate,
           ),
         );
       }
@@ -102,6 +111,174 @@ class ExamParser {
     });
 
     return exams;
+  }
+
+  List<ExamItem> _parseTimelineCards(Document document) {
+    final exams = <ExamItem>[];
+    final containers = document.querySelectorAll('.timeline-item, .widget-box');
+
+    for (final box in containers) {
+      // 若 .timeline-item 内部包含 .widget-box，跳过外层防重复
+      if (box.classes.contains('timeline-item') &&
+          box.querySelector('.widget-box') != null) {
+        continue;
+      }
+      final rawText = box.text;
+      if (!rawText.contains('考试时间') && !rawText.contains('考试名称')) {
+        continue;
+      }
+
+      final headerEl = box.querySelector(
+        '.widget-header, .widget-title, h4, h5',
+      );
+      final headerTitle = _cleanCourseTitle(headerEl?.text ?? '');
+
+      final lines = rawText
+          .split(RegExp(r'[\r\n]+'))
+          .map((l) => l.trim())
+          .where((l) => l.isNotEmpty)
+          .toList();
+
+      final parsed = _extractExamFromLines(
+        lines,
+        titleOverride: headerTitle,
+      );
+      if (parsed != null) {
+        exams.add(parsed);
+      }
+    }
+    return exams;
+  }
+
+  List<ExamItem> _parseTimelineTextFallback(String bodyText) {
+    if (!bodyText.contains('考试时间')) return const <ExamItem>[];
+    final lines = bodyText
+        .split(RegExp(r'[\r\n]+'))
+        .map((l) => l.trim())
+        .where((l) => l.isNotEmpty)
+        .toList();
+
+    final exams = <ExamItem>[];
+    String? pendingTitle;
+    var currentBlock = <String>[];
+
+    void flushBlock() {
+      if (currentBlock.isEmpty) return;
+      final item = _extractExamFromLines(
+        currentBlock,
+        titleOverride: pendingTitle ?? '',
+      );
+      if (item != null) {
+        exams.add(item);
+      }
+      currentBlock = <String>[];
+      pendingTitle = null;
+    }
+
+    for (var i = 0; i < lines.length; i++) {
+      final line = lines[i];
+      if (line.startsWith('考试名称') || line.startsWith('考试时间')) {
+        if (currentBlock.isNotEmpty &&
+            line.startsWith('考试名称') &&
+            currentBlock.any((l) => l.startsWith('考试时间'))) {
+          flushBlock();
+        }
+        if (pendingTitle == null && i > 0) {
+          final prev = lines[i - 1];
+          if (!prev.contains('：') &&
+              !prev.contains(':') &&
+              !RegExp(r'^\d{8}$').hasMatch(prev) &&
+              !prev.contains('考试时间轴')) {
+            pendingTitle = _cleanCourseTitle(prev);
+          }
+        }
+        currentBlock.add(line);
+      } else if (currentBlock.isNotEmpty &&
+          (line.startsWith('地点') ||
+              line.startsWith('考试地点') ||
+              line.startsWith('座位号') ||
+              line.startsWith('准考证号'))) {
+        currentBlock.add(line);
+      } else if (currentBlock.isNotEmpty &&
+          currentBlock.any((l) => l.startsWith('考试时间'))) {
+        flushBlock();
+      }
+    }
+    flushBlock();
+    return exams;
+  }
+
+  ExamItem? _extractExamFromLines(
+    List<String> lines, {
+    String titleOverride = '',
+  }) {
+    var courseName = titleOverride.trim();
+    var examTimeStr = '';
+    var location = '';
+    var seatNumber = '';
+    var examType = '期末考试';
+
+    for (final line in lines) {
+      final match = RegExp(r'^([^：:]+)[：:](.*)$').firstMatch(line);
+      if (match == null) continue;
+      final label = match.group(1)!.trim();
+      final value = match.group(2)!.trim();
+
+      if (label.contains('课程名称') && value.isNotEmpty) {
+        courseName = _cleanCourseTitle(value);
+      } else if (label.contains('考试名称') && value.isNotEmpty) {
+        examType = value;
+      } else if (label.contains('考试时间') && value.isNotEmpty) {
+        examTimeStr = value;
+      } else if (label.contains('地点') && value.isNotEmpty) {
+        location = value;
+      } else if (label.contains('座位') && value.isNotEmpty) {
+        seatNumber = value;
+      }
+    }
+
+    if (courseName.isEmpty || examTimeStr.isEmpty) {
+      return null;
+    }
+
+    return _buildExamItem(
+      courseName: courseName,
+      examTimeStr: examTimeStr,
+      location: location,
+      seatNumber: seatNumber,
+      examType: examType,
+    );
+  }
+
+  String _cleanCourseTitle(String raw) {
+    final trimmed = raw.trim().replaceAll(RegExp(r'\s+'), ' ');
+    // 剥离形如 "(1323S04008-01) 智能仪表与工业总线" 的课程号前缀
+    final match = RegExp(r'^\([A-Za-z0-9_-]+\)\s*(.+)$').firstMatch(trimmed);
+    return match != null ? match.group(1)!.trim() : trimmed;
+  }
+
+  ExamItem _buildExamItem({
+    required String courseName,
+    required String examTimeStr,
+    required String location,
+    required String seatNumber,
+    required String examType,
+  }) {
+    final parsedDate = _parseExamDateTime(examTimeStr);
+    final datePart = parsedDate != null
+        ? '${parsedDate.year}-${parsedDate.month.toString().padLeft(2, '0')}-${parsedDate.day.toString().padLeft(2, '0')}'
+        : examTimeStr;
+
+    return ExamItem(
+      id: '${courseName}_$examTimeStr',
+      courseName: courseName,
+      examDate: datePart,
+      examTime: examTimeStr,
+      location: location,
+      seatNumber: seatNumber,
+      examType: examType,
+      parsedDateTime: parsedDate,
+    );
   }
 
   /// 从形如 "2026-11-20 09:00-11:00" 中解析起始 DateTime

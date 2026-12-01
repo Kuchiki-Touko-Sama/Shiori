@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:shiori/app/app.dart';
+import 'package:shiori/core/storage/secret_store.dart';
 import 'package:shiori/core/storage/shared_preferences_provider.dart';
 import 'package:shiori/data/gateway/edu_gateway.dart';
 import 'package:shiori/data/gateway/hbu_urp_gateway.dart';
@@ -49,6 +50,7 @@ void main() {
       ProviderScope(
         overrides: [
           sharedPreferencesProvider.overrideWithValue(prefs),
+          secretStoreProvider.overrideWithValue(InMemorySecretStore()),
           hbuUrpGatewayProvider.overrideWithValue(LocalTestEduGateway()),
         ],
         child: const ShioriApp(),
@@ -64,7 +66,20 @@ void main() {
     expect(find.text('成绩'), findsWidgets);
     expect(find.text('考试'), findsWidgets);
     expect(find.text('我的'), findsWidgets);
-    expect(find.text('第 1 周'), findsOneWidget);
+    expect(find.textContaining(RegExp(r'^第 \d+ 周$')), findsOneWidget);
+  });
+
+  testWidgets('点击课表周次弹出选择面板并可切换周次', (tester) async {
+    await pumpApp(tester);
+
+    await tester.tap(find.textContaining(RegExp(r'^第 \d+ 周$')));
+    await tester.pumpAndSettle();
+
+    expect(find.text('选择查看周次'), findsOneWidget);
+    await tester.tap(find.text('第5周'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('第 5 周'), findsOneWidget);
   });
 
   testWidgets('切换到「成绩」页并显示 GPA 与成绩列表', (tester) async {
@@ -103,6 +118,8 @@ void main() {
     await pumpApp(tester);
 
     await tester.tap(find.byIcon(Icons.person_outline));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('深色'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('深色'));
     await tester.pumpAndSettle();

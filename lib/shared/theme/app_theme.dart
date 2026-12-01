@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 /// 默认种子色：Material 绿（与 Kazumi 默认一致）。
 const Color kDefaultSeedColor = Color(0xFF4CAF50);
@@ -52,11 +53,21 @@ ThemeData buildAppTheme({
       linearTrackColor: colorScheme.surfaceContainerHighest,
       circularTrackColor: colorScheme.surfaceContainerHighest,
     ),
-    appBarTheme: const AppBarTheme(
+    appBarTheme: AppBarTheme(
       elevation: 0,
       scrolledUnderElevation: 0,
       backgroundColor: Colors.transparent,
       surfaceTintColor: Colors.transparent,
+      systemOverlayStyle: SystemUiOverlayStyle(
+        statusBarColor: Colors.transparent,
+        statusBarIconBrightness: isDark ? Brightness.light : Brightness.dark,
+        statusBarBrightness: isDark ? Brightness.dark : Brightness.light,
+        systemNavigationBarColor: Colors.transparent,
+        systemNavigationBarDividerColor: Colors.transparent,
+        systemNavigationBarIconBrightness:
+            isDark ? Brightness.light : Brightness.dark,
+        systemNavigationBarContrastEnforced: false,
+      ),
     ),
     navigationBarTheme: NavigationBarThemeData(
       backgroundColor: useOled ? Colors.black : null,
