@@ -1,52 +1,113 @@
 # Shiori 栞
 
-河北大学教务系统第三方客户端（Android，Flutter 构建）。课表、成绩与 GPA、
-考试安排、一键评教——纯客户端架构，不设后端，凭据只保存在手机本地。
+面向**河北大学（HBU）新版 URP 综合教务系统**的第三方 Android 客户端，基于 Flutter 与 Material 3 构建。
 
-> 本项目仅供学习交流使用，不收集任何用户数据，请勿用于抢课等高频请求场景。
+软件采用**纯客户端架构**，不设任何后端服务器：所有网络请求仅在你的手机与学校网关/教务系统之间直连发生，账号密码与会话 Cookie 仅加密保存在本地设备中。
 
-## 功能规划
+> [!NOTE]
+> 本项目仅供学习与日常课表、成绩、考试查询交流使用，不收集或上传任何个人数据；请勿用于抢课等高频自动化请求场景。
 
-| 模块 | 状态 |
-| --- | --- |
-| Material 3 主题系统（绿色种子色 / 动态取色 / OLED 纯黑） | ✅ Phase 0 完成 |
-| WebVPN 加密 URL 改写（AES-128-CFB） | ✅ Phase 0 完成 |
-| WebVPN 登录（WebView 兜底 + Cookie 桥接持久化 + 会话状态机） | ✅ Phase 1 完成 |
-| 原生协议直接登录（A 路径，依赖抓包） | 🚧 抓包逆向就绪待接入 |
-| 周课表（M3 自绘 GridView）+ 系统日历导入（.ics）+ 考试安排倒计时 | ✅ Phase 2 完成 |
-| 历年成绩 + GPA 多模式计算引擎 + fl_chart 走势曲线 | ✅ Phase 3 完成 |
-| 一键评教（问卷智能解析、表单构建、批量好评与进度反馈） | ✅ Phase 4 完成 |
-| GitHub Releases 自查更新 / 隐私免责声明 / 架构打磨 | ✅ Phase 5 完成 |
+---
 
-完整规划见 `docs/`；协议逆向笔记与抓包指引见 [docs/protocol.md](docs/protocol.md)。
+## 核心特性
 
-## 技术栈
+### 1. 复杂认证链路与本地凭据管理
+- **双接入模式**：支持**校外 WebVPN 模式**（内置网瑞达 AES-128-CFB URL 加密改写与网关协议段持久化）与**校园网直连模式**切换。
+- **分段引导式登录**：通过内置 WebView 自动识别并串接 **WebVPN 网关 → CAS 统一身份认证 → 融合门户（ePortal）→ 二次 CAS 短信验证码 → 新版 URP 教务**完整登录链，自动填充本地凭据，仅将算术图形验证码与手机短信验证码保留给用户确认。
+- **原生无损 Cookie 桥接与会话探活**：通过 Android 原生 `CookieManager` 通道实现按域名隔离同步与持久化落盘（避免特殊字符截断与跨域污染）；冷启动及请求期自动校验真实 URP 会话状态。
+- **分级退出机制**：支持常规退出（保留设备信任与本地加密保存的学号/密码）与「切换账号」（彻底清除 Cookie 与加密凭据）。
 
-Flutter 3 (Material 3) · Riverpod · go_router · dio · drift · pointycastle
+### 2. 课表查看与教学周自动校准
+- **Material 3 周课表视图**：按周渲染课程网格卡片，点击课程查看教师、教室、节次、学分与周次详情，弹窗层级位于悬浮底栏之上。
+- **当前教学周自动识别**：登录及拉取课表/成绩数据时自动提取 URP 校历头部周次并本地锚定第 1 周起始日期，后续按自然周自动推算当前周，支持手动切换任意周次与一键「回到本周」。
+- **系统日历导出**：支持将当前课表导出为标准 `.ics`（RFC 5545）日历文件，便于导入手机系统日历并设置上课提醒。
 
-## 开发环境（Windows）
+### 3. 历年成绩、挂科展示与 GPA 引擎
+- **全量成绩聚合**：并行拉取 URP「全部及格成绩」「不及格成绩（含尚不及格与曾不及格记录）」及「本学期已出分成绩」，按课程、学期与成绩去重合并展示。
+- **精准 GPA 核算**：
+  - 默认内置**河北大学官方 5.0 制**（依据教务处官方对照表：`0~59` 为 `0`，`60~64` 每 1 分区间步进 `+0.2`，`65~94` 每 1 分区间步进 `+0.1`，`95~100` 为 `5.0`；等级制 `优=4.5 / 良=3.5 / 中=2.5 / 及格=1.0 / 不及格=0`），并优先采用教务返回的官方 `gradePointScore`；
+  - 支持在**河北大学 5.0 制**（默认）、**标准 4.0 阶梯制**、**北大 4.0 曲线制**与 **WES 4.0 制**（`85~100 -> 4.0`、`75~84 -> 3.0`、`60~74 -> 2.0`）间实时切换对比；
+  - **未及格记录（尚不及格与曾不及格）不计入已获学分、加权均分与 GPA**，教务标记为不计绩点的网上通识选修课亦不稀释 GPA 分母；重修通过科目、未及格科目与不计绩点科目均在卡片中明确标识。
+- **学期筛选与走势曲线**：支持按学期过滤与历年总体汇总，并通过 `fl_chart` 绘制历年各学期 GPA / 均分走势折线图。
 
-1. Flutter SDK stable ≥ 3.24（国内镜像：
-   `PUB_HOSTED_URL=https://pub.flutter-io.cn`、
-   `FLUTTER_STORAGE_BASE_URL=https://storage.flutter-io.cn`）
-2. Android Studio（Android SDK + JDK 17）
-3. `flutter doctor` 确认环境就绪
+### 4. 考试安排与教学评估
+- **考试安排**：解析新版 URP 考试时间轴（`.timeline-item` / `.widget-box`）及传统表格数据，展示考试时间、地点、座位号、考试形式与倒计时，已考完科目保留展示并附带状态标识。
+- **教学评估**：展示待评教与已评教课程清单，解析问卷结构与提交参数，支持单门及批量教学评价。
+
+### 5. 现代视觉与系统适配
+- **Material 3 设计**：支持多套绿色系预设主题色板、Android Material You 动态取色、浅色 / 深色 / OLED 纯黑模式，以及无厚重阴影的平面化成绩卡片。
+- **全面屏 Edge-to-Edge**：原生开启透明状态栏与透明底部手势导航条适配。
+
+---
+
+## 技术栈与目录结构
+
+- **框架与语言**：Flutter（Dart `^3.13.7`）、Material 3
+- **状态与路由**：`flutter_riverpod`、`go_router`
+- **网络与逆向传输**：`dio`、`cookie_jar`、`dio_cookie_manager`、`webview_flutter`、`pointycastle`、`html`、`fast_gbk`
+- **安全与本地存储**：`flutter_secure_storage`、`shared_preferences`、`drift` / `sqlite3_flutter_libs`
+- **图表与主题**：`fl_chart`、`dynamic_color`
+
+```text
+lib/
+├── app/            # 应用入口壳层、路由配置与底部悬浮导航 RootShell
+├── core/
+│   ├── calculator/ # GPA 换算与学分汇总引擎（HBU 5.0 等多种模式）
+│   ├── calendar/   # 教学周自动识别、ICS 日历导出
+│   ├── network/    # Dio 客户端、WebVPN 拦截器、Android 原生 Cookie 桥接
+│   ├── session/    # 登录状态机与真实会话探活
+│   ├── storage/    # SecureStorage 加密凭据存储、SharedPreferences 封装
+│   ├── transport/  # WebVPN URL 加解密改写（AES-128-CFB）
+│   └── updater/    # GitHub Releases 更新检查
+├── data/
+│   ├── gateway/    # HbuUrpGateway（URP 课表/成绩/考试/评教接口封装）
+│   ├── models/     # Course、GradeItem、ExamItem、EvaluationItem 等数据模型
+│   └── parsers/    # JSON 与 HTML 容错解析器
+├── features/       # auth、timetable、grades、exam、evaluation、settings 页面与控制器
+└── shared/         # 主题配置（AppTheme / ThemeController）与公共组件
+```
+
+更多协议抓包与逆向细节可参考 [docs/protocol.md](docs/protocol.md)。
+
+---
+
+## 构建与开发指南
+
+### 环境要求
+- Flutter SDK（Dart `^3.13.7`）
+- Android Studio / Android SDK，以及配套 JDK（项目 Gradle 配置使用 `Android Studio JBR 21`）
+- Android 构建工具链：`Gradle 9.5.0` / `AGP 9.3.1` / `Kotlin 2.4.20`
+
+### 本地开发与验证
 
 ```bash
+# 1. 拉取依赖
 flutter pub get
-flutter analyze   # very_good_analysis
-flutter test      # 含 WebVPN URL 改写已知答案测试
+
+# 2. 静态分析（very_good_analysis）
+dart analyze
+
+# 3. 运行全量单元测试与组件测试
+flutter test --no-pub
+
+# 4. 运行调试版
 flutter run
 ```
 
-## 贡献
+### 构建 Release APK
+项目已在 [android/app/build.gradle.kts](android/app/build.gradle.kts) 中默认对 `release` 构建开启 **R8 代码混淆与资源压缩**，并限定仅打包 **64 位 ARM（`arm64-v8a`）** 原生库以减小安装包体积：
 
-协议抓包结果请按 `docs/protocol.md` 的模板补充；抓包文件务必脱敏。
+```bash
+flutter build apk --release
+```
 
-## 许可
+构建产物输出于 `build/app/outputs/flutter-apk/app-release.apk`，R8 混淆映射文件位于 `build/app/outputs/mapping/release/mapping.txt`。如需对 Dart 代码符号一并混淆，可附加 `--obfuscate --split-debug-info=build/app/outputs/symbols`。
 
-待定（公开仓库时补充）。参考致谢：
-[Kazumi](https://github.com/Predidit/Kazumi)（UI 风格）、
-[webvpn-dlut](https://github.com/ESWZY/webvpn-dlut)（WebVPN URL 算法）、
-[JLU_schedule](https://github.com/JFyuhong/JLU_schedule)（会话管理设计）、
-[sachet](https://github.com/wyvern1723/sachet)（Flutter 教务客户端架构）。
+---
+
+## 致谢与参考
+
+- [Kazumi](https://github.com/Predidit/Kazumi)（UI 与主题风格参考）
+- [webvpn-dlut](https://github.com/ESWZY/webvpn-dlut)（网瑞达 WebVPN URL 加密算法参考）
+- [JLU_schedule](https://github.com/JFyuhong/JLU_schedule)（高校客户端会话管理思路）
+- [sachet](https://github.com/wyvern1723/sachet)（Flutter 教务客户端架构参考）

@@ -148,7 +148,11 @@ class GradeParser {
             score: numericScore,
             gradePoint: gradePoint > 0
                 ? gradePoint
-                : GpaCalculator.calculatePoint(numericScore, GpaAlgorithm.hbu5),
+                : GpaCalculator.calculatePointForRaw(
+                    rawScore,
+                    GpaAlgorithm.hbu5,
+                    numericScore: numericScore,
+                  ),
             courseType: courseType,
             semester: semester.isNotEmpty ? semester : '2026-2027-1',
             examType: examType,
@@ -272,7 +276,11 @@ class GradeParser {
       final gradePoint = parsedGp ??
           (hasExplicitGpKey
               ? 0.0
-              : GpaCalculator.calculatePoint(numericScore, GpaAlgorithm.hbu5));
+              : GpaCalculator.calculatePointForRaw(
+                  rawScore,
+                  GpaAlgorithm.hbu5,
+                  numericScore: numericScore,
+                ));
 
       final isRetake = m['studyModeCode']?.toString().trim() == '04' ||
           (m['studyModeName']?.toString().contains('重修') ?? false);

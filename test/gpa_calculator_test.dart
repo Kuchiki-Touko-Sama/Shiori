@@ -4,25 +4,49 @@ import 'package:shiori/data/models/grade.dart';
 
 void main() {
   group('GpaCalculator 算法与汇总测试', () {
-    test('单门课程绩点换算（河大 5.0 官方分段制）', () {
+    test('单门课程绩点换算（河大 5.0 官方分段与等级制）', () {
       expect(GpaCalculator.calculatePoint(100, GpaAlgorithm.hbu5), 5.0);
       expect(GpaCalculator.calculatePoint(97, GpaAlgorithm.hbu5), 5.0);
       expect(GpaCalculator.calculatePoint(95, GpaAlgorithm.hbu5), 5.0);
-      expect(GpaCalculator.calculatePoint(94, GpaAlgorithm.hbu5), 4.9);
+      expect(GpaCalculator.calculatePoint(94.9, GpaAlgorithm.hbu5), 4.9);
       expect(GpaCalculator.calculatePoint(85, GpaAlgorithm.hbu5), 4.0);
       expect(GpaCalculator.calculatePoint(79, GpaAlgorithm.hbu5), 3.4);
       expect(GpaCalculator.calculatePoint(65, GpaAlgorithm.hbu5), 2.0);
+      expect(GpaCalculator.calculatePoint(64.5, GpaAlgorithm.hbu5), 1.8);
       expect(GpaCalculator.calculatePoint(64, GpaAlgorithm.hbu5), 1.8);
       expect(GpaCalculator.calculatePoint(60, GpaAlgorithm.hbu5), 1.0);
-      expect(GpaCalculator.calculatePoint(59, GpaAlgorithm.hbu5), 0.0);
+      expect(GpaCalculator.calculatePoint(59.9, GpaAlgorithm.hbu5), 0.0);
+
+      expect(
+        GpaCalculator.calculatePointForRaw('优', GpaAlgorithm.hbu5),
+        4.5,
+      );
+      expect(
+        GpaCalculator.calculatePointForRaw('良', GpaAlgorithm.hbu5),
+        3.5,
+      );
+      expect(
+        GpaCalculator.calculatePointForRaw('中', GpaAlgorithm.hbu5),
+        2.5,
+      );
+      expect(
+        GpaCalculator.calculatePointForRaw('及格', GpaAlgorithm.hbu5),
+        1.0,
+      );
+      expect(
+        GpaCalculator.calculatePointForRaw('不及格', GpaAlgorithm.hbu5),
+        0.0,
+      );
     });
 
-    test('单门课程绩点换算（河大 4.0 制）', () {
-      expect(GpaCalculator.calculatePoint(100, GpaAlgorithm.hbu4), 4.0);
-      expect(GpaCalculator.calculatePoint(90, GpaAlgorithm.hbu4), 4.0);
-      expect(GpaCalculator.calculatePoint(85, GpaAlgorithm.hbu4), 3.5);
-      expect(GpaCalculator.calculatePoint(60, GpaAlgorithm.hbu4), 1.0);
-      expect(GpaCalculator.calculatePoint(59, GpaAlgorithm.hbu4), 0.0);
+    test('单门课程绩点换算（WES 4.0 制）', () {
+      expect(GpaCalculator.calculatePoint(95, GpaAlgorithm.wes4), 4.0);
+      expect(GpaCalculator.calculatePoint(85, GpaAlgorithm.wes4), 4.0);
+      expect(GpaCalculator.calculatePoint(84, GpaAlgorithm.wes4), 3.0);
+      expect(GpaCalculator.calculatePoint(75, GpaAlgorithm.wes4), 3.0);
+      expect(GpaCalculator.calculatePoint(74, GpaAlgorithm.wes4), 2.0);
+      expect(GpaCalculator.calculatePoint(60, GpaAlgorithm.wes4), 2.0);
+      expect(GpaCalculator.calculatePoint(59, GpaAlgorithm.wes4), 0.0);
     });
 
     test('单门课程绩点换算（标准 4.0 阶梯制）', () {
@@ -42,7 +66,7 @@ void main() {
       expect(GpaCalculator.parseScore('不及格'), 50.0);
     });
 
-    test('多门课程加权 GPA 与平均分统计计算', () {
+    test('多门课程加权 GPA 与平均分统计计算（含标准 4.0 切换重算）', () {
       final grades = [
         const GradeItem(
           id: 'g1',
@@ -50,7 +74,7 @@ void main() {
           credit: 4,
           rawScore: '90',
           score: 90,
-          gradePoint: 4,
+          gradePoint: 4.5,
         ),
         const GradeItem(
           id: 'g2',
@@ -58,26 +82,33 @@ void main() {
           credit: 2,
           rawScore: '80',
           score: 80,
-          gradePoint: 3,
+          gradePoint: 3.5,
         ),
       ];
 
-      // HBU 4.0 兼容模式：
-      // 高等数学 (4 学分): 90分 -> 4.0绩点，加权绩点 = 16
-      // 大学英语 (2 学分): 80分 -> (80-60)/10 + 1.0 = 3.0绩点，加权绩点 = 6
-      // 总学分 = 6, 平均 GPA = (16 + 6) / 6 = 3.67
-      // 加权均分 = (90 * 4 + 80 * 2) / 6 = (360 + 160) / 6 = 86.7
-      final summary = GpaCalculator.calculate(
-        grades: grades,
-        algorithm: GpaAlgorithm.hbu4,
-      );
+      // 河大 5.0 制：
+      // (4 * 4.5 + 2 * 3.5) / 6 = 25.0 / 6 = 4.17
+      final hbuSummary = GpaCalculator.calculate(grades: grades);
+      expect(hbuSummary.totalCredits, 6.0);
+      expect(hbuSummary.passedCredits, 6.0);
+      expect(hbuSummary.courseCount, 2);
+      expect(hbuSummary.failedCoursesCount, 0);
+      expect(hbuSummary.gpa, 4.17);
+      expect(hbuSummary.weightedAverage, 86.7);
 
-      expect(summary.totalCredits, 6.0);
-      expect(summary.passedCredits, 6.0);
-      expect(summary.courseCount, 2);
-      expect(summary.failedCoursesCount, 0);
-      expect(summary.gpa, 3.67);
-      expect(summary.weightedAverage, 86.7);
+      // 切换标准 4.0 阶梯制：(4 * 4.0 + 2 * 3.0) / 6 = 3.67
+      final stdSummary = GpaCalculator.calculate(
+        grades: grades,
+        algorithm: GpaAlgorithm.standard4,
+      );
+      expect(stdSummary.gpa, 3.67);
+
+      // 切换 WES 4.0 制：(4 * 4.0 + 2 * 3.0) / 6 = 3.67
+      final wesSummary = GpaCalculator.calculate(
+        grades: grades,
+        algorithm: GpaAlgorithm.wes4,
+      );
+      expect(wesSummary.gpa, 3.67);
     });
 
     test('不及格与曾经不及格记录及无绩点慕课不稀释学分与 GPA（默认河大 5.0 制）', () {
