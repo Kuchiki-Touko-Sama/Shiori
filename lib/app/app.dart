@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shiori/app/router.dart';
+import 'package:shiori/core/session/session_keep_alive.dart';
 import 'package:shiori/shared/theme/app_theme.dart';
 import 'package:shiori/shared/theme/theme_controller.dart';
 
@@ -67,7 +68,9 @@ class ShioriApp extends ConsumerWidget {
                 isDark ? Brightness.light : Brightness.dark,
             systemNavigationBarContrastEnforced: false,
           ),
-          child: child ?? const SizedBox.shrink(),
+          child: SessionKeepAliveHost(
+            child: child ?? const SizedBox.shrink(),
+          ),
         );
       },
       routerConfig: ref.watch(routerProvider),

@@ -6,6 +6,7 @@ import 'package:shiori/core/calculator/gpa_calculator.dart';
 import 'package:shiori/data/models/grade.dart';
 import 'package:shiori/features/grades/grades_controller.dart';
 import 'package:shiori/shared/widgets/frosted_app_bar.dart';
+import 'package:shiori/shared/widgets/session_status_banner.dart';
 
 /// 成绩与 GPA 统计页面。
 class GradesPage extends ConsumerWidget {
@@ -63,6 +64,11 @@ class GradesPage extends ConsumerWidget {
         child: ListView(
           padding: const EdgeInsets.fromLTRB(16, 8, 16, 96),
           children: [
+            SessionStatusBanner(
+              hasCachedData: state.allGrades.isNotEmpty,
+              lastSyncedAt: state.lastSyncedAt,
+              margin: const EdgeInsets.only(bottom: 8),
+            ),
             _SummaryHeaderCard(
               summary: state.currentSummary,
               algorithm: state.algorithm,

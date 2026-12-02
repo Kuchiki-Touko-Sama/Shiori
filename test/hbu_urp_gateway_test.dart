@@ -338,5 +338,23 @@ void main() {
       expect(gradeCard.elevation, 0);
       expect(gradeCard.shadowColor, Colors.transparent);
     });
+
+    test('备选兼容端点均携带 skipExpiredCallbackKey 以防老端点误杀全局会话', () async {
+      final extraByPath = <String, dynamic>{};
+      final dio = Dio()
+        ..httpClientAdapter = _StubAdapter((options) {
+          extraByPath[options.path] = options.extra['shiori_skip_expired_callback'];
+          return (statusCode: 404, body: '', realUri: null);
+        });
+
+      final gateway = HbuUrpGateway(dio: dio);
+      await gateway.getExams();
+
+      final ksActionKey = extraByPath.keys.firstWhere(
+        (k) => k.contains('ksAction.do'),
+      );
+      expect(extraByPath[ksActionKey], isTrue);
+      expect(gateway.lastExamsAuthorized, isFalse);
+    });
   });
 }

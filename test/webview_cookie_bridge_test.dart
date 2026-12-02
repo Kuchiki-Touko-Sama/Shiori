@@ -6,6 +6,8 @@ class _FakeWebViewCookieTransport implements WebViewCookieTransport {
   _FakeWebViewCookieTransport(this.cookiesByUrl);
 
   final Map<String, String> cookiesByUrl;
+  final List<({Uri url, String header})> setCookieCalls =
+      <({Uri url, String header})>[];
   bool flushed = false;
   bool clearedSession = false;
   bool clearedAll = false;
@@ -14,7 +16,9 @@ class _FakeWebViewCookieTransport implements WebViewCookieTransport {
   Future<String?> getCookies(Uri url) async => cookiesByUrl[url.toString()];
 
   @override
-  Future<void> setCookie(Uri url, String cookieHeader) async {}
+  Future<void> setCookie(Uri url, String cookieHeader) async {
+    setCookieCalls.add((url: url, header: cookieHeader));
+  }
 
   @override
   Future<void> flush() async {
@@ -100,6 +104,60 @@ void main() {
       );
       final tgt = casLyuap.firstWhere((c) => c.name == 'CASTGC');
       expect(tgt.value, 'TGT-abc-xyz==');
+    });
+
+    test('syncFromCookieJar 反向回写 CookieJar 到 WebView 并为无过期 CASTGC 延长 3 天 Max-Age',
+        () async {
+      final transport = _FakeWebViewCookieTransport(<String, String>{});
+      final bridge = WebViewCookieBridge(transport: transport);
+      final jar = CookieJar();
+
+      await jar.saveFromResponse(
+        Uri.parse('https://cas.hbu.edu.cn/lyuapServer/'),
+        [
+          Cookie('CASTGC', 'TGT-3day-persist')
+            ..domain = 'cas.hbu.edu.cn'
+            ..path = '/lyuapServer',
+        ],
+      );
+      await jar.saveFromResponse(
+        Uri.parse('https://v.hbu.cn/'),
+        [
+          Cookie('wengine_vpn_ticketv_hbu_cn', 'vpn_fresh_999')
+            ..domain = 'v.hbu.cn'
+            ..path = '/'
+            ..httpOnly = true,
+        ],
+      );
+
+      final count = await bridge.syncFromCookieJar(cookieJar: jar);
+      expect(count, greaterThanOrEqualTo(2));
+      expect(transport.flushed, isTrue);
+
+      final casSet = transport.setCookieCalls.firstWhere(
+        (c) => c.header.startsWith('CASTGC='),
+      );
+      expect(casSet.header, contains('Max-Age=259200'));
+      expect(casSet.header, contains('Secure'));
+
+      final vpnSet = transport.setCookieCalls.firstWhere(
+        (c) => c.header.startsWith('wengine_vpn_ticketv_hbu_cn='),
+      );
+      expect(vpnSet.header, contains('HttpOnly'));
+    });
+
+    test('expireCasTickets 主动失效 CASTGC 与 session Cookie', () async {
+      final transport = _FakeWebViewCookieTransport(<String, String>{});
+      final bridge = WebViewCookieBridge(transport: transport);
+
+      await bridge.expireCasTickets();
+      expect(transport.flushed, isTrue);
+      expect(
+        transport.setCookieCalls.any(
+          (c) => c.header.contains('CASTGC=;') && c.header.contains('Max-Age=0'),
+        ),
+        isTrue,
+      );
     });
   });
 }

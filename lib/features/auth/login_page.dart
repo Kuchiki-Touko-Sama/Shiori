@@ -4,9 +4,11 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:shiori/core/network/cookie_jar_provider.dart';
+import 'package:shiori/core/network/dio_client.dart';
 import 'package:shiori/core/network/webview_cookie_bridge.dart';
 import 'package:shiori/core/session/session_manager.dart';
-import 'package:shiori/core/transport/webvpn_url.dart';
+import 'package:shiori/core/session/silent_session_refresher.dart';
 import 'package:shiori/features/auth/auth_flow_state.dart';
 import 'package:shiori/features/auth/login_controller.dart';
 import 'package:shiori/features/evaluation/evaluation_controller.dart';
@@ -19,7 +21,7 @@ import 'package:webview_flutter/webview_flutter.dart';
 /// 河北大学教务系统分段引导登录页面（方案 B）。
 ///
 /// 支持两条自适应认证路径：
-/// 1. 校外 WebVPN 直登（推荐）：`https://v.hbu.cn/login?cas_login=true` → CAS (+ 短信) → URP；
+/// 1. 校外推荐（方案一）：经公网 CAS 直接为 WebVPN 签票，保留公网域名「3天免登录」与短信设备信任；
 /// 2. 融合门户入口：`https://eportal.hbu.edu.cn/#/index56` → CAS → 门户点击「教务系统学生端」（拦截 `target="_blank"`）→ URP。
 ///
 /// 在 CAS 阶段支持从 Android Keystore（`SecretStore`）安全自动填充学号与密码，
@@ -43,8 +45,11 @@ class _LoginPageState extends ConsumerState<LoginPage> {
   bool _showCredentialCard = true;
 
   String? _lastAutoFilledKey;
+  String? _lastAutoCheckedCasKey;
+  String? _lastAutoCheckedSmsKey;
   String? _lastAutoClickedPortalKey;
   String? _lastAutoClickedVpnKey;
+  int _webVpnGateClickCount = 0;
   Timer? _spaInspectTimer;
 
   @override
@@ -65,17 +70,29 @@ class _LoginPageState extends ConsumerState<LoginPage> {
     if (kIsWeb ||
         defaultTargetPlatform == TargetPlatform.windows ||
         defaultTargetPlatform == TargetPlatform.linux ||
-        defaultTargetPlatform == TargetPlatform.macOS) {
+        defaultTargetPlatform == TargetPlatform.macOS ||
+        WebViewPlatform.instance == null) {
       return;
+    }
+
+    final cookieJar = ref.read(cookieJarProvider);
+    final cookieBridge = ref.read(webViewCookieBridgeProvider);
+    final initialLoginState = ref.read(loginControllerProvider);
+
+    await cookieBridge.syncFromCookieJar(cookieJar: cookieJar);
+    if (initialLoginState.entryMode == LoginEntryMode.webVpnCas) {
+      await HbuSilentSessionRefresher.ensureWebVpnPreWarmed(
+        dio: ref.read(dioClientProvider),
+        cookieJar: cookieJar,
+        cookieBridge: cookieBridge,
+        forceRefresh: true,
+      );
     }
 
     final initialUri = ref.read(loginControllerProvider).initialUri;
     final controller = WebViewController();
     await controller.setJavaScriptMode(JavaScriptMode.unrestricted);
-    await controller.setUserAgent(
-      'Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 '
-      '(KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36',
-    );
+    await controller.setUserAgent(kAppBrowserUserAgent);
     await controller.addJavaScriptChannel(
       'ShioriAuthChannel',
       onMessageReceived: (message) {
@@ -128,7 +145,6 @@ class _LoginPageState extends ConsumerState<LoginPage> {
     final uri = Uri.tryParse(request.url);
     if (uri == null) return NavigationDecision.navigate;
 
-    final host = uri.host.toLowerCase();
     final isWebVpnMode =
         ref.read(sessionControllerProvider).networkMode == NetworkMode.webVpn ||
             ref.read(loginControllerProvider).entryMode ==
@@ -136,9 +152,11 @@ class _LoginPageState extends ConsumerState<LoginPage> {
 
     // 融合门户中「教务系统学生端」的 href 为 http://zhjw.hbu.cn/login，
     // 校外 WebVPN 模式下直接改写为 WebVPN 加密入口，防止手机流量直连内网超时卡死。
-    if (isWebVpnMode &&
-        (host == 'zhjw.hbu.cn' || host == 'jwxt.hbu.edu.cn')) {
-      final rewritten = WebVpnUrlRewriter.hbu().toWebVpn(uri);
+    final rewritten = HbuAuthDomScripts.rewriteUrpForWebVpnIfNeeded(
+      uri,
+      isWebVpnMode: isWebVpnMode,
+    );
+    if (rewritten != null) {
       unawaited(_controller?.loadRequest(rewritten));
       return NavigationDecision.prevent;
     }
@@ -192,41 +210,9 @@ class _LoginPageState extends ConsumerState<LoginPage> {
     var domInfo = const <String, dynamic>{};
     try {
       final result = await controller.runJavaScriptReturningResult(
-        '''
-        (function() {
-          var title = document.title || '';
-          var body = document.body ? (document.body.innerText || '') : '';
-          var userInput = document.querySelector('#userName, input[name="username"], #user_name');
-          var pwdInput = document.querySelector('#password, input[type="password"]');
-          var smsInput = document.querySelector('#smsCode, input[name="smsCode"]');
-          var isVisible = function(el) {
-            if (!el) return false;
-            var s = window.getComputedStyle(el);
-            return s.display !== 'none' && s.visibility !== 'hidden' && el.offsetParent !== null;
-          };
-          var portalItem = document.querySelector('a.index_appItem__1NL8x');
-          var casBtn = document.querySelector('#cas-login');
-          return JSON.stringify({
-            href: window.location.href || '',
-            title: title,
-            bodyText: body.slice(0, 4000),
-            hasPasswordInput: isVisible(pwdInput),
-            hasVisibleSmsInput: isVisible(smsInput),
-            hasPortalAppItem: !!portalItem,
-            hasWebVpnCasButton: !!casBtn
-          });
-        })()
-        ''',
+        HbuAuthDomScripts.inspectDomJs,
       );
-
-      var clean = result.toString();
-      if (clean.startsWith('"') && clean.endsWith('"')) {
-        clean = jsonDecode(clean) as String;
-      }
-      final dynamic decoded = jsonDecode(clean);
-      if (decoded is Map<String, dynamic>) {
-        domInfo = decoded;
-      }
+      domInfo = HbuAuthDomScripts.parseDomProbeResult(result);
     } on Exception {
       // 忽略页面跳转过程中的瞬态 JS 报错
     }
@@ -252,14 +238,15 @@ class _LoginPageState extends ConsumerState<LoginPage> {
     // 3. 按阶段执行自动引导动作
     switch (analysis.stage) {
       case AuthFlowStage.casPrimary:
+        await _ensureCasAutoLoginChecked(controller, effectiveHref);
         await _maybeAutofillCasForm(controller, effectiveHref);
       case AuthFlowStage.webVpnGate:
         await _maybeTriggerWebVpnCas(controller, effectiveHref);
       case AuthFlowStage.eportal:
         await _maybeClickPortalUrp(controller, effectiveHref);
       case AuthFlowStage.casMfaSms:
-        // 手机验证码阶段需用户手工操作，自动收起无关干扰提示
-        break;
+        // 自动勾选常用设备/IP 信任复选框，其余验证码交互交由用户完成
+        await _ensureSmsCommonDeviceChecked(controller, effectiveHref);
       case AuthFlowStage.urpReady:
         final ok = await notifier.finalizeLogin(activePageUri: effectiveUri);
         if (ok && mounted) {
@@ -335,6 +322,36 @@ class _LoginPageState extends ConsumerState<LoginPage> {
     }
   }
 
+  Future<void> _ensureCasAutoLoginChecked(
+    WebViewController controller,
+    String pageKey,
+  ) async {
+    if (_lastAutoCheckedCasKey == pageKey) return;
+    _lastAutoCheckedCasKey = pageKey;
+    try {
+      await controller.runJavaScript(
+        HbuAuthDomScripts.ensureCasAutoLoginCheckedJs,
+      );
+    } on Exception {
+      // ignore
+    }
+  }
+
+  Future<void> _ensureSmsCommonDeviceChecked(
+    WebViewController controller,
+    String pageKey,
+  ) async {
+    if (_lastAutoCheckedSmsKey == pageKey) return;
+    _lastAutoCheckedSmsKey = pageKey;
+    try {
+      await controller.runJavaScript(
+        HbuAuthDomScripts.ensureSmsCommonDeviceCheckedJs,
+      );
+    } on Exception {
+      // ignore
+    }
+  }
+
   Future<void> _maybeAutofillCasForm(
     WebViewController controller,
     String pageKey,
@@ -386,8 +403,13 @@ class _LoginPageState extends ConsumerState<LoginPage> {
             var rem = document.querySelector('#rememberMe');
             if (rem && !rem.checked) rem.click();
           }
+          var vpnRem = document.querySelector('input[name="remember_cookie"]');
+          if (vpnRem && !vpnRem.checked) vpnRem.click();
         })();
         ''',
+      );
+      await controller.runJavaScript(
+        HbuAuthDomScripts.ensureCasAutoLoginCheckedJs,
       );
     } on Exception {
       // ignore
@@ -398,20 +420,14 @@ class _LoginPageState extends ConsumerState<LoginPage> {
     WebViewController controller,
     String pageKey,
   ) async {
-    if (_lastAutoClickedVpnKey == pageKey) return;
+    if (_lastAutoClickedVpnKey == pageKey || _webVpnGateClickCount >= 1) {
+      return;
+    }
     _lastAutoClickedVpnKey = pageKey;
+    _webVpnGateClickCount++;
 
     try {
-      await controller.runJavaScript(
-        '''
-        (function() {
-          var casBtn = document.querySelector('#cas-login');
-          if (casBtn) {
-            casBtn.click();
-          }
-        })();
-        ''',
-      );
+      await controller.runJavaScript(HbuAuthDomScripts.clickWebVpnCasJs);
     } on Exception {
       // ignore
     }
@@ -425,22 +441,7 @@ class _LoginPageState extends ConsumerState<LoginPage> {
 
     try {
       final clicked = await controller.runJavaScriptReturningResult(
-        '''
-        (function() {
-          var items = document.querySelectorAll('a.index_appItem__1NL8x, a');
-          for (var i = 0; i < items.length; i++) {
-            var el = items[i];
-            var text = (el.innerText || el.textContent || '').trim();
-            var href = el.getAttribute('href') || '';
-            if (text.indexOf('教务系统学生端') !== -1 || href.indexOf('zhjw.hbu.cn') !== -1) {
-              el.removeAttribute('target');
-              el.click();
-              return 'clicked';
-            }
-          }
-          return 'not_found';
-        })()
-        ''',
+        HbuAuthDomScripts.clickPortalUrpJs,
       );
       if (clicked.toString().contains('clicked')) {
         _lastAutoClickedPortalKey = pageKey;
@@ -485,18 +486,41 @@ class _LoginPageState extends ConsumerState<LoginPage> {
 
   Future<void> _switchEntryMode(LoginEntryMode mode) async {
     _lastAutoFilledKey = null;
+    _lastAutoCheckedCasKey = null;
+    _lastAutoCheckedSmsKey = null;
     _lastAutoClickedPortalKey = null;
     _lastAutoClickedVpnKey = null;
+    _webVpnGateClickCount = 0;
     ref.read(loginControllerProvider.notifier).setEntryMode(mode);
+    if (mode == LoginEntryMode.webVpnCas) {
+      await HbuSilentSessionRefresher.ensureWebVpnPreWarmed(
+        dio: ref.read(dioClientProvider),
+        cookieJar: ref.read(cookieJarProvider),
+        cookieBridge: ref.read(webViewCookieBridgeProvider),
+        forceRefresh: true,
+      );
+    }
     final target = ref.read(loginControllerProvider).initialUri;
     await _controller?.loadRequest(target);
   }
 
   Future<void> _resetWebViewCookies() async {
     _lastAutoFilledKey = null;
+    _lastAutoCheckedCasKey = null;
+    _lastAutoCheckedSmsKey = null;
     _lastAutoClickedPortalKey = null;
     _lastAutoClickedVpnKey = null;
+    _webVpnGateClickCount = 0;
     await ref.read(webViewCookieBridgeProvider).clearAllCookies();
+    if (ref.read(loginControllerProvider).entryMode ==
+        LoginEntryMode.webVpnCas) {
+      await HbuSilentSessionRefresher.ensureWebVpnPreWarmed(
+        dio: ref.read(dioClientProvider),
+        cookieJar: ref.read(cookieJarProvider),
+        cookieBridge: ref.read(webViewCookieBridgeProvider),
+        forceRefresh: true,
+      );
+    }
     final target = ref.read(loginControllerProvider).initialUri;
     await _controller?.loadRequest(target);
     if (mounted) {
@@ -576,7 +600,7 @@ class _LoginPageState extends ConsumerState<LoginPage> {
               CheckedPopupMenuItem<String>(
                 value: 'entry_webvpn',
                 checked: loginState.entryMode == LoginEntryMode.webVpnCas,
-                child: const Text('校外 WebVPN 直登（推荐）'),
+                child: const Text('校外公网 CAS -> WebVPN（推荐）'),
               ),
               CheckedPopupMenuItem<String>(
                 value: 'entry_eportal',

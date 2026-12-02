@@ -31,6 +31,7 @@ class _MockCookieTransport implements WebViewCookieTransport {
 
   final Map<String, String> data;
   bool flushed = false;
+  bool setCookieCalled = false;
 
   @override
   Future<bool> clearAllCookies() async => true;
@@ -47,7 +48,9 @@ class _MockCookieTransport implements WebViewCookieTransport {
   Future<String?> getCookies(Uri url) async => data[url.toString()];
 
   @override
-  Future<void> setCookie(Uri url, String cookieHeader) async {}
+  Future<void> setCookie(Uri url, String cookieHeader) async {
+    setCookieCalled = true;
+  }
 }
 
 void main() {
@@ -129,6 +132,14 @@ void main() {
 
       final target = WebVpnUrlRewriter.getValidatedTarget('zhjw.hbu.cn');
       expect(target?.schemeOverride, 'https');
+      expect(transport.setCookieCalled, isTrue);
+    });
+
+    test('方案一：校外 WebVPN 模式默认入口为公网 CAS 并指向 v.hbu.cn 回调', () {
+      final uri = container.read(loginControllerProvider).initialUri;
+      expect(uri.host, 'cas.hbu.edu.cn');
+      expect(uri.path, '/lyuapServer/login');
+      expect(uri.queryParameters['service'], 'https://v.hbu.cn/login?cas_login=true');
     });
 
     test('finalizeLogin 探活失败时不标记已登录且不完成退出', () async {

@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shiori/data/models/exam.dart';
 import 'package:shiori/features/exam/exam_controller.dart';
 import 'package:shiori/shared/widgets/frosted_app_bar.dart';
+import 'package:shiori/shared/widgets/session_status_banner.dart';
 
 /// 考试安排页面。
 class ExamPage extends ConsumerWidget {
@@ -39,22 +40,32 @@ class ExamPage extends ConsumerWidget {
               )
             : null,
       ),
-      body: RefreshIndicator(
-        onRefresh: () => ref
-            .read(examControllerProvider.notifier)
-            .loadExams(forceRefresh: true),
-        child: state.exams.isEmpty && !state.isLoading
-            ? _buildEmptyView(context, scheme)
-            : ListView.separated(
-                padding: const EdgeInsets.fromLTRB(16, 16, 16, 96),
-                itemCount: state.exams.length,
-                separatorBuilder: (context, index) =>
-                    const SizedBox(height: 12),
-                itemBuilder: (context, index) {
-                  final exam = state.exams[index];
-                  return _ExamCard(exam: exam);
-                },
-              ),
+      body: Column(
+        children: [
+          SessionStatusBanner(
+            hasCachedData: state.exams.isNotEmpty,
+            lastSyncedAt: state.lastSyncedAt,
+          ),
+          Expanded(
+            child: RefreshIndicator(
+              onRefresh: () => ref
+                  .read(examControllerProvider.notifier)
+                  .loadExams(forceRefresh: true),
+              child: state.exams.isEmpty && !state.isLoading
+                  ? _buildEmptyView(context, scheme)
+                  : ListView.separated(
+                      padding: const EdgeInsets.fromLTRB(16, 16, 16, 96),
+                      itemCount: state.exams.length,
+                      separatorBuilder: (context, index) =>
+                          const SizedBox(height: 12),
+                      itemBuilder: (context, index) {
+                        final exam = state.exams[index];
+                        return _ExamCard(exam: exam);
+                      },
+                    ),
+            ),
+          ),
+        ],
       ),
     );
   }

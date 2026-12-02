@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shiori/data/models/evaluation.dart';
 import 'package:shiori/features/evaluation/evaluation_controller.dart';
 import 'package:shiori/shared/widgets/frosted_app_bar.dart';
+import 'package:shiori/shared/widgets/session_status_banner.dart';
 
 /// 一键评教页面。
 class EvaluationPage extends ConsumerStatefulWidget {
@@ -47,7 +48,7 @@ class _EvaluationPageState extends ConsumerState<EvaluationPage>
                 ? null
                 : () => ref
                     .read(evaluationControllerProvider.notifier)
-                    .loadEvaluations(),
+                    .loadEvaluations(forceRefresh: true),
           ),
         ],
       ),
@@ -56,9 +57,15 @@ class _EvaluationPageState extends ConsumerState<EvaluationPage>
           : RefreshIndicator(
               onRefresh: () => ref
                   .read(evaluationControllerProvider.notifier)
-                  .loadEvaluations(),
+                  .loadEvaluations(forceRefresh: true),
               child: CustomScrollView(
                 slivers: [
+                  SliverToBoxAdapter(
+                    child: SessionStatusBanner(
+                      hasCachedData: state.evaluations.isNotEmpty,
+                      lastSyncedAt: state.lastSyncedAt,
+                    ),
+                  ),
                   // 顶部概览与一键评教卡片
                   SliverToBoxAdapter(
                     child: Padding(

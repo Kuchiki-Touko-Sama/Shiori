@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:shiori/core/transport/webvpn_url.dart';
 
 /// 河北大学认证流程阶段。
@@ -29,11 +31,161 @@ enum AuthFlowStage {
 
 /// 校外 / 校内登录入口偏好。
 enum LoginEntryMode {
-  /// 校外推荐：直接通过 WebVPN CAS（`https://v.hbu.cn/login?cas_login=true`）合并两次认证
+  /// 校外推荐：经公网 CAS 为 WebVPN 签票（保留公网域名下「3天免登录」与短信常用设备信任）
   webVpnCas,
 
   /// 从融合门户进入（`https://eportal.hbu.edu.cn/#/index56`，适合校园网直连或手动走门户）
   eportal,
+}
+
+/// 河北大学认证流程中复用的入口地址、URL 改写与 DOM 探针脚本。
+///
+/// 统一由交互式登录页（`LoginPage`）与后台隐式续期 WebView 复用，避免重复维护选择器。
+class HbuAuthDomScripts {
+  const HbuAuthDomScripts._();
+
+  static final Uri webVpnLoginCallbackUri =
+      Uri.parse('https://v.hbu.cn/login?cas_login=true');
+  static final Uri webVpnGateUri = Uri.parse('https://v.hbu.cn/login');
+  static final Uri eportalEntryUri =
+      Uri.parse('https://eportal.hbu.edu.cn/#/index56');
+
+  /// 方案一推荐入口：走公网 `cas.hbu.edu.cn` 直接为 WebVPN 签票。
+  static Uri buildPublicCasForWebVpnUri() => Uri.parse(
+        'https://cas.hbu.edu.cn/lyuapServer/login'
+        '?service=${Uri.encodeComponent(webVpnLoginCallbackUri.toString())}',
+      );
+
+  /// 在 WebVPN 模式下，若页面跳转到内网 `zhjw.hbu.cn` / `jwxt.hbu.edu.cn`，改写为 WebVPN 代理 URL。
+  static Uri? rewriteUrpForWebVpnIfNeeded(
+    Uri uri, {
+    required bool isWebVpnMode,
+  }) {
+    if (!isWebVpnMode) return null;
+    final host = uri.host.toLowerCase();
+    if (host == 'zhjw.hbu.cn' || host == 'jwxt.hbu.edu.cn') {
+      return WebVpnUrlRewriter.hbu().toWebVpn(uri);
+    }
+    return null;
+  }
+
+  /// 轻量 DOM 探针 JS，提取标题、文本摘要及关键表单/按钮状态。
+  static const String inspectDomJs = '''
+    (function() {
+      var title = document.title || '';
+      var body = document.body ? (document.body.innerText || '') : '';
+      var userInput = document.querySelector('#userName, input[name="username"], #user_name');
+      var pwdInput = document.querySelector('#password, input[type="password"]');
+      var smsInput = document.querySelector('#smsCode, input[name="smsCode"]');
+      var isVisible = function(el) {
+        if (!el) return false;
+        var s = window.getComputedStyle(el);
+        return s.display !== 'none' && s.visibility !== 'hidden' && el.offsetParent !== null;
+      };
+      var portalItem = document.querySelector('a.index_appItem__1NL8x');
+      var casBtn = document.querySelector('#cas-login');
+      return JSON.stringify({
+        href: window.location.href || '',
+        title: title,
+        bodyText: body.slice(0, 4000),
+        hasPasswordInput: isVisible(pwdInput),
+        hasVisibleSmsInput: isVisible(smsInput),
+        hasPortalAppItem: !!portalItem,
+        hasWebVpnCasButton: !!casBtn,
+        hasUserInput: isVisible(userInput)
+      });
+    })()
+  ''';
+
+  /// 安全解析 `runJavaScriptReturningResult` 返回的 DOM 探针 JSON。
+  static Map<String, dynamic> parseDomProbeResult(Object? raw) {
+    if (raw == null) return const <String, dynamic>{};
+    try {
+      var clean = raw.toString();
+      if (clean.startsWith('"') && clean.endsWith('"')) {
+        final inner = jsonDecode(clean);
+        if (inner is String) clean = inner;
+      }
+      final dynamic decoded = jsonDecode(clean);
+      if (decoded is Map<String, dynamic>) {
+        return decoded;
+      }
+    } on FormatException {
+      // 忽略页面跳转过程中的瞬态 JS 返回格式异常
+    }
+    return const <String, dynamic>{};
+  }
+
+  /// 点击融合门户中的「教务系统学生端」。
+  static const String clickPortalUrpJs = '''
+    (function() {
+      var items = document.querySelectorAll('a.index_appItem__1NL8x, a');
+      for (var i = 0; i < items.length; i++) {
+        var el = items[i];
+        var text = (el.innerText || el.textContent || '').trim();
+        var href = el.getAttribute('href') || '';
+        if (text.indexOf('教务系统学生端') !== -1 || href.indexOf('zhjw.hbu.cn') !== -1) {
+          el.removeAttribute('target');
+          el.click();
+          return 'clicked';
+        }
+      }
+      return 'not_found';
+    })()
+  ''';
+
+  /// 触发 WebVPN 网关页的 CAS 登录并默认勾选「下次自动登录」。
+  static const String clickWebVpnCasJs = '''
+    (function() {
+      var vpnRem = document.querySelector('input[name="remember_cookie"]');
+      if (vpnRem && !vpnRem.checked) vpnRem.click();
+      var casBtn = document.querySelector('#cas-login');
+      if (casBtn) {
+        casBtn.click();
+        return 'clicked';
+      }
+      return 'not_found';
+    })()
+  ''';
+
+  /// 在 CAS 首次登录页自动勾选「3天免登录」（Ant Design autoLogin 复选框）。
+  static const String ensureCasAutoLoginCheckedJs = '''
+    (function() {
+      var labels = document.querySelectorAll('label.ant-checkbox-wrapper, label');
+      for (var i = 0; i < labels.length; i++) {
+        var text = (labels[i].innerText || labels[i].textContent || '').trim();
+        if (text.indexOf('3天免登录') !== -1 || text.indexOf('免登录') !== -1) {
+          var cb = labels[i].querySelector('input[type="checkbox"]');
+          if (cb && !cb.checked) {
+            cb.click();
+          }
+          break;
+        }
+      }
+    })()
+  ''';
+
+  /// 在 CAS 二次短信验证页自动勾选常用设备/IP 信任（`#isCommonIP` 等）。
+  static const String ensureSmsCommonDeviceCheckedJs = '''
+    (function() {
+      var directCb = document.querySelector('#isCommonIP, input[name="isCommonIP"]');
+      if (directCb && !directCb.checked) {
+        directCb.click();
+        return 'checked_direct';
+      }
+      var cbs = document.querySelectorAll('input[type="checkbox"]');
+      for (var i = 0; i < cbs.length; i++) {
+        var cb = cbs[i];
+        var wrapper = cb.closest ? cb.closest('label') : cb.parentElement;
+        var text = wrapper ? (wrapper.innerText || wrapper.textContent || '') : '';
+        if (text.indexOf('常用') !== -1 || text.indexOf('信任') !== -1 || text.indexOf('免验证') !== -1) {
+          if (!cb.checked) cb.click();
+          return 'checked_label';
+        }
+      }
+      return 'none';
+    })()
+  ''';
 }
 
 /// 单次页面 URL + DOM 探针分析结果。

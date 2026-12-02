@@ -42,9 +42,9 @@ class LoginState {
   Uri get initialUri {
     switch (entryMode) {
       case LoginEntryMode.webVpnCas:
-        return Uri.parse('https://v.hbu.cn/login?cas_login=true');
+        return HbuAuthDomScripts.buildPublicCasForWebVpnUri();
       case LoginEntryMode.eportal:
-        return Uri.parse('https://eportal.hbu.edu.cn/#/index56');
+        return HbuAuthDomScripts.eportalEntryUri;
     }
   }
 
@@ -155,7 +155,7 @@ class LoginController extends Notifier<LoginState> {
       stage: AuthFlowStage.initial,
       clearErrorMessage: true,
       statusHint: mode == LoginEntryMode.webVpnCas
-          ? '已切换至校外 WebVPN 单次 CAS 认证入口'
+          ? '已切换至公网 CAS -> WebVPN 入口（保留独立设备信任）'
           : '已切换至河北大学融合门户入口',
     );
   }
@@ -194,14 +194,14 @@ class LoginController extends Notifier<LoginState> {
         return '正在加载认证页面...';
       case AuthFlowStage.casPrimary:
         return state.hasAutofillCredentials
-            ? '已识别 CAS 认证页：可自动填充学号密码，完成算术验证码后登录'
-            : '请完成统一身份认证（建议勾选「3天免登录」）';
+            ? '已识别 CAS 认证页：已预填凭据并勾选「3天免登录」，完成算术验证码后登录'
+            : '请完成统一身份认证（已自动勾选「3天免登录」）';
       case AuthFlowStage.eportal:
         return '已进入融合门户，正在自动定位「教务系统学生端」...';
       case AuthFlowStage.webVpnGate:
         return '已到达 WebVPN 网关，正在前往 CAS 统一认证...';
       case AuthFlowStage.casMfaSms:
-        return '需要手机短信验证码安全验证，建议勾选设备信任后提交';
+        return '需要手机短信验证码安全验证（已尝试自动勾选常用设备/IP 信任）';
       case AuthFlowStage.urpReady:
         return '已进入 URP 教务系统，准备校验会话并同步数据...';
       case AuthFlowStage.verifying:
@@ -284,8 +284,9 @@ class LoginController extends Notifier<LoginState> {
         }
       }
 
-      // 6. 清理旧网关缓存并标记会话就绪
+      // 6. 清理旧网关缓存、延长 CAS 免登录票据在 WebView 磁盘的持久寿命并标记会话就绪
       HbuUrpGateway.clearProbedData();
+      await cookieBridge.syncFromCookieJar(cookieJar: cookieJar);
       final resolvedDisplayName =
           probe.displayName ?? state.detectedDisplayName;
 

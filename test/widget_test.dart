@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:shiori/app/app.dart';
+import 'package:shiori/core/storage/academic_cache.dart';
 import 'package:shiori/core/storage/secret_store.dart';
 import 'package:shiori/core/storage/shared_preferences_provider.dart';
 import 'package:shiori/data/gateway/edu_gateway.dart';
@@ -135,4 +136,118 @@ void main() {
     expect(prefs.getBool('theme.oledDark'), isTrue);
     expect(prefs.getString('theme.mode'), 'dark');
   });
+
+  testWidgets('会话过期时课表、成绩、考试页仍展示本地持久化缓存与非阻塞重连提示条', (tester) async {
+    SharedPreferences.setMockInitialValues(<String, Object>{
+      'session.had_session': true,
+      'session.student_id': '20231806007',
+      'session.display_name': '赵睿哲',
+    });
+    final prefs = await SharedPreferences.getInstance();
+    final cache = AcademicCache(prefs);
+    final syncedAt = DateTime(2026, 12, 2, 9);
+
+    await cache.saveTimetable(
+      studentId: '20231806007',
+      semesters: const ['2026-2027学年秋季学期'],
+      courses: const [
+        Course(
+          id: 'cached_c1',
+          name: '缓存数字信号处理',
+          dayOfWeek: 1,
+          startPeriod: 1,
+          endPeriod: 2,
+          weeks: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+          classroom: 'B2座 102',
+        ),
+      ],
+      syncedAt: syncedAt,
+    );
+    await cache.saveGrades(
+      studentId: '20231806007',
+      grades: const [
+        GradeItem(
+          id: 'cached_g1',
+          courseName: '缓存编译原理',
+          credit: 3.5,
+          rawScore: '91',
+          score: 91,
+          gradePoint: 4.1,
+          semester: '2025-2026-2',
+        ),
+      ],
+      syncedAt: syncedAt,
+    );
+    await cache.saveExams(
+      studentId: '20231806007',
+      exams: [
+        ExamItem(
+          id: 'cached_e1',
+          courseName: '缓存嵌入式系统期末',
+          examDate: '2026-12-20',
+          examTime: '09:00-11:00',
+          location: 'A1座 302',
+          parsedDateTime: DateTime(2026, 12, 20, 9),
+        ),
+      ],
+      syncedAt: syncedAt,
+    );
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          sharedPreferencesProvider.overrideWithValue(prefs),
+          secretStoreProvider.overrideWithValue(InMemorySecretStore()),
+          hbuUrpGatewayProvider.overrideWithValue(
+            const _EmptyOfflineGateway(),
+          ),
+        ],
+        child: const ShioriApp(),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // 课表页正常渲染缓存课程与非阻塞横幅
+    expect(find.textContaining('当前展示本地缓存（会话休眠）'), findsOneWidget);
+    expect(find.text('重连'), findsWidgets);
+    expect(find.text('重登'), findsWidgets);
+    expect(find.textContaining('缓存数字信号处理'), findsOneWidget);
+
+    // 切换成绩页正常渲染缓存成绩与横幅
+    await tester.tap(find.text('成绩').first);
+    await tester.pumpAndSettle();
+    expect(find.text('缓存编译原理'), findsOneWidget);
+
+    // 切换考试页正常渲染缓存考试与横幅
+    await tester.tap(find.text('考试').first);
+    await tester.pumpAndSettle();
+    expect(find.text('缓存嵌入式系统期末'), findsOneWidget);
+  });
+}
+
+class _EmptyOfflineGateway implements EduSystemGateway {
+  const _EmptyOfflineGateway();
+
+  @override
+  Future<List<String>> getAvailableSemesters() async => const [];
+
+  @override
+  Future<List<EvaluationItem>> getEvaluations() async => const [];
+
+  @override
+  Future<List<ExamItem>> getExams({String? semester}) async => const [];
+
+  @override
+  Future<List<GradeItem>> getGrades({String? semester}) async => const [];
+
+  @override
+  Future<List<Course>> getTimetable({String? semester}) async => const [];
+
+  @override
+  Future<bool> submitEvaluation(
+    EvaluationItem item, {
+    int rating = 5,
+    String comment = '',
+  }) async =>
+      false;
 }

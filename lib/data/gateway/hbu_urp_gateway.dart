@@ -4,6 +4,7 @@ import 'package:fast_gbk/fast_gbk.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shiori/core/calendar/semester_week.dart';
 import 'package:shiori/core/network/dio_client.dart';
+import 'package:shiori/core/network/webvpn_interceptor.dart';
 import 'package:shiori/data/gateway/edu_gateway.dart';
 import 'package:shiori/data/models/course.dart';
 import 'package:shiori/data/models/evaluation.dart';
@@ -49,6 +50,12 @@ class HbuUrpGateway implements EduSystemGateway {
 
   /// 最近一次从 URP 校历头部提取到的真实教学周
   static int? _detectedCurrentWeek;
+
+  /// 最近一次各业务请求是否确认收到了已登录状态下的正常响应（用于防空覆盖持久化缓存）。
+  bool lastTimetableAuthorized = false;
+  bool lastExamsAuthorized = false;
+  bool lastGradesAuthorized = false;
+  bool lastEvaluationsAuthorized = false;
 
   /// 获取最近提取到的真实当前周次
   static int? get detectedCurrentWeek => _detectedCurrentWeek;
@@ -154,12 +161,18 @@ class HbuUrpGateway implements EduSystemGateway {
     return false;
   }
 
+  static const Map<String, dynamic> _skipExpiredExtra = <String, dynamic>{
+    WebVpnInterceptor.skipExpiredCallbackKey: true,
+  };
+
   @override
   Future<List<Course>> getTimetable({String? semester}) async {
     // 1. 若已有前端探针注入的权威真实课表，优先直接呈现
     if (_cachedProbedCourses != null) {
+      lastTimetableAuthorized = true;
       return _cachedProbedCourses!;
     }
+    lastTimetableAuthorized = false;
 
     // 2. 优先访问课表主页提取内嵌动态 Token 并发起真实 POST 请求
     try {
@@ -175,6 +188,10 @@ class HbuUrpGateway implements EduSystemGateway {
       final indexBytes = indexResp.data;
       if (indexBytes != null && indexBytes.isNotEmpty) {
         final indexHtml = _decodeBytes(indexBytes);
+        if (!_isAuthRedirectUri(indexResp.realUri) &&
+            !_isAuthRedirectHtml(indexHtml)) {
+          lastTimetableAuthorized = true;
+        }
         final detectedWeek = SemesterWeekHelper.extractTeachingWeek(indexHtml);
         if (detectedWeek != null) {
           setDetectedCurrentWeek(detectedWeek);
@@ -191,6 +208,7 @@ class HbuUrpGateway implements EduSystemGateway {
             realPostUrl,
             options: Options(
               responseType: ResponseType.bytes,
+              extra: _skipExpiredExtra,
               headers: {
                 'Accept': 'application/json, text/javascript, */*; q=0.01',
                 'X-Requested-With': 'XMLHttpRequest',
@@ -202,6 +220,7 @@ class HbuUrpGateway implements EduSystemGateway {
           if (schedBytes != null && schedBytes.isNotEmpty) {
             final content = _decodeBytes(schedBytes);
             if (!_isAuthRedirectHtml(content)) {
+              lastTimetableAuthorized = true;
               final courses = timetableParser.parse(content);
               if (courses.isNotEmpty) {
                 _cachedProbedCourses = courses;
@@ -228,11 +247,12 @@ class HbuUrpGateway implements EduSystemGateway {
 
     for (final url in candidateUrls) {
       try {
-        // 先尝试 GET 请求
+        // 先尝试 GET 请求（备选端点禁用全局过期误杀回调）
         var response = await dio.get<List<int>>(
           url,
           options: Options(
             responseType: ResponseType.bytes,
+            extra: _skipExpiredExtra,
             validateStatus: (status) => status != null && status < 400,
           ),
         );
@@ -240,9 +260,11 @@ class HbuUrpGateway implements EduSystemGateway {
         var bytes = response.data;
         if (bytes != null && bytes.isNotEmpty) {
           final content = _decodeBytes(bytes);
-          if (!_isAuthRedirectHtml(content)) {
+          if (!_isAuthRedirectUri(response.realUri) &&
+              !_isAuthRedirectHtml(content)) {
             final courses = timetableParser.parse(content);
             if (courses.isNotEmpty) {
+              lastTimetableAuthorized = true;
               _cachedProbedCourses = courses;
               return courses;
             }
@@ -255,6 +277,7 @@ class HbuUrpGateway implements EduSystemGateway {
             url,
             options: Options(
               responseType: ResponseType.bytes,
+              extra: _skipExpiredExtra,
               headers: {
                 'Accept': 'application/json, text/javascript, */*; q=0.01',
                 'X-Requested-With': 'XMLHttpRequest',
@@ -265,9 +288,11 @@ class HbuUrpGateway implements EduSystemGateway {
           bytes = response.data;
           if (bytes != null && bytes.isNotEmpty) {
             final content = _decodeBytes(bytes);
-            if (!_isAuthRedirectHtml(content)) {
+            if (!_isAuthRedirectUri(response.realUri) &&
+                !_isAuthRedirectHtml(content)) {
               final courses = timetableParser.parse(content);
               if (courses.isNotEmpty) {
+                lastTimetableAuthorized = true;
                 _cachedProbedCourses = courses;
                 return courses;
               }
@@ -282,13 +307,15 @@ class HbuUrpGateway implements EduSystemGateway {
     return _cachedProbedCourses ?? const <Course>[];
   }
 
-  Future<List<ExamItem>> _requestAndParseExams(
+  Future<({bool authorized, List<ExamItem> exams})> _requestAndParseExams(
     String url, {
     bool isPost = false,
     String? referer,
+    bool skipExpiredCallback = true,
   }) async {
     final options = Options(
       responseType: ResponseType.bytes,
+      extra: skipExpiredCallback ? _skipExpiredExtra : null,
       headers: {
         'Accept': isPost
             ? 'application/json, text/javascript, */*; q=0.01'
@@ -303,11 +330,11 @@ class HbuUrpGateway implements EduSystemGateway {
         : await dio.get<List<int>>(url, options: options);
     final bytes = response.data;
     if (bytes == null || bytes.isEmpty || _isAuthRedirectUri(response.realUri)) {
-      return const <ExamItem>[];
+      return (authorized: false, exams: const <ExamItem>[]);
     }
     final content = _decodeBytes(bytes);
     if (_isAuthRedirectHtml(content)) {
-      return const <ExamItem>[];
+      return (authorized: false, exams: const <ExamItem>[]);
     }
 
     final detectedWeek = SemesterWeekHelper.extractTeachingWeek(content);
@@ -317,7 +344,7 @@ class HbuUrpGateway implements EduSystemGateway {
 
     final exams = examParser.parse(content);
     if (exams.isNotEmpty) {
-      return exams;
+      return (authorized: true, exams: exams);
     }
 
     // 若 index 页面采用动态 Token 异步加载考试 JSON，则追踪发起请求
@@ -330,12 +357,12 @@ class HbuUrpGateway implements EduSystemGateway {
         final dynamicUrl = rawPath.startsWith('/')
             ? '$hbuJwxtBase$rawPath'
             : '$hbuJwxtBase/student/examinationManagement/$rawPath';
-        final subExams = await _requestAndParseExams(
+        final subResult = await _requestAndParseExams(
           dynamicUrl,
           referer: url,
         );
-        if (subExams.isNotEmpty) {
-          return subExams;
+        if (subResult.exams.isNotEmpty) {
+          return subResult;
         }
         return await _requestAndParseExams(
           dynamicUrl,
@@ -344,15 +371,20 @@ class HbuUrpGateway implements EduSystemGateway {
         );
       }
     }
-    return const <ExamItem>[];
+    return (
+      authorized: content.contains('URP') || content.contains('考试'),
+      exams: const <ExamItem>[],
+    );
   }
 
   @override
   Future<List<ExamItem>> getExams({String? semester}) async {
     // 1. 若已有前端探针注入的权威真实考试，优先直接呈现
     if (_cachedProbedExams != null) {
+      lastExamsAuthorized = true;
       return _cachedProbedExams!;
     }
+    lastExamsAuthorized = false;
 
     final candidateUrls = [
       '$hbuJwxtBase/student/examinationManagement/examPlan/index',
@@ -364,27 +396,36 @@ class HbuUrpGateway implements EduSystemGateway {
       '$legacyJwxtBase/ksAction.do?actionType=7',
     ];
 
-    for (final url in candidateUrls) {
+    for (var i = 0; i < candidateUrls.length; i++) {
+      final url = candidateUrls[i];
+      final skipCallback = i > 0;
       try {
-        final exams = await _requestAndParseExams(
+        final result = await _requestAndParseExams(
           url,
           referer: '$hbuJwxtBase/index',
+          skipExpiredCallback: skipCallback,
         );
-        if (exams.isNotEmpty) {
-          _cachedProbedExams = exams;
-          return exams;
+        if (result.authorized) {
+          lastExamsAuthorized = true;
+        }
+        if (result.exams.isNotEmpty) {
+          _cachedProbedExams = result.exams;
+          return result.exams;
         }
 
         // 若为数据接口且 GET 未果，尝试 POST 请求
         if (url.endsWith('/data') || url.endsWith('/callback')) {
-          final postExams = await _requestAndParseExams(
+          final postResult = await _requestAndParseExams(
             url,
             isPost: true,
             referer: '$hbuJwxtBase/index',
           );
-          if (postExams.isNotEmpty) {
-            _cachedProbedExams = postExams;
-            return postExams;
+          if (postResult.authorized) {
+            lastExamsAuthorized = true;
+          }
+          if (postResult.exams.isNotEmpty) {
+            _cachedProbedExams = postResult.exams;
+            return postResult.exams;
           }
         }
       } on Exception {
@@ -397,10 +438,11 @@ class HbuUrpGateway implements EduSystemGateway {
   }
 
   /// 拉取单个 URP 成绩分类页（提取动态 Token 并回退到静态端点 / 页面内联表格）。
-  Future<List<GradeItem>> _fetchScoreCategory(
+  Future<({bool authorized, List<GradeItem> grades})> _fetchScoreCategory(
     String category, {
     List<String>? callbackSubPaths,
     List<String> actions = const <String>['callback', 'data'],
+    bool skipExpiredCallback = true,
   }) async {
     final indexUrl =
         '$hbuJwxtBase/student/integratedQuery/scoreQuery/$category/index';
@@ -410,6 +452,7 @@ class HbuUrpGateway implements EduSystemGateway {
         indexUrl,
         options: Options(
           responseType: ResponseType.bytes,
+          extra: skipExpiredCallback ? _skipExpiredExtra : null,
           headers: const {
             'Accept': 'text/html,application/xhtml+xml,*/*',
             'Referer': '$hbuJwxtBase/index',
@@ -421,11 +464,11 @@ class HbuUrpGateway implements EduSystemGateway {
       if (indexBytes == null ||
           indexBytes.isEmpty ||
           _isAuthRedirectUri(indexResp.realUri)) {
-        return const <GradeItem>[];
+        return (authorized: false, grades: const <GradeItem>[]);
       }
       final indexHtml = _decodeBytes(indexBytes);
       if (_isAuthRedirectHtml(indexHtml)) {
-        return const <GradeItem>[];
+        return (authorized: false, grades: const <GradeItem>[]);
       }
 
       final detectedWeek = SemesterWeekHelper.extractTeachingWeek(indexHtml);
@@ -467,29 +510,32 @@ class HbuUrpGateway implements EduSystemGateway {
           allowPostFallback: true,
         );
         if (parsed.isNotEmpty) {
-          return parsed;
+          return (authorized: true, grades: parsed);
         }
       }
 
       // 若页面本身以 HTML 表格或内嵌脚本直接渲染（常见于部分不及格成绩页面）
       final htmlGrades = gradeParser.parse(indexHtml);
       if (htmlGrades.isNotEmpty) {
-        return htmlGrades;
+        return (authorized: true, grades: htmlGrades);
       }
+      return (authorized: true, grades: const <GradeItem>[]);
     } on Exception {
       // 分类端点拉取失败时不阻断其余成绩分类合并
     }
-    return const <GradeItem>[];
+    return (authorized: false, grades: const <GradeItem>[]);
   }
 
   Future<List<GradeItem>> _requestAndParseGrades(
     String url, {
     String? referer,
     bool allowPostFallback = false,
+    bool skipExpiredCallback = true,
   }) async {
     Future<List<GradeItem>?> tryMethod({required bool isPost}) async {
       final options = Options(
         responseType: ResponseType.bytes,
+        extra: skipExpiredCallback ? _skipExpiredExtra : null,
         headers: {
           'Accept': '*/*',
           'X-Requested-With': 'XMLHttpRequest',
@@ -589,6 +635,7 @@ class HbuUrpGateway implements EduSystemGateway {
   Future<List<GradeItem>> getGrades({String? semester}) async {
     // 1. 若已有前端探针注入的权威真实成绩，优先直接呈现
     if (_cachedProbedGrades != null) {
+      lastGradesAuthorized = true;
       if (semester != null && semester.isNotEmpty) {
         return _cachedProbedGrades!
             .where((g) => g.semester == semester)
@@ -596,10 +643,16 @@ class HbuUrpGateway implements EduSystemGateway {
       }
       return _cachedProbedGrades!;
     }
+    lastGradesAuthorized = false;
 
     // 2. 并行拉取「全部及格成绩」「不及格成绩（真实端点为 unpassed/scores/callback）」「本学期已出分成绩」并去重合并
-    final categoryResults = await Future.wait<List<GradeItem>>([
-      _fetchScoreCategory('allPassingScores'),
+    // 仅主类别 allPassingScores 允许在确认为未登录页时向全局广播/触发静默续期，其余并发子请求禁用以免竞态误杀
+    final categoryResults =
+        await Future.wait<({bool authorized, List<GradeItem> grades})>([
+      _fetchScoreCategory(
+        'allPassingScores',
+        skipExpiredCallback: false,
+      ),
       _fetchScoreCategory(
         'unpassedScores',
         callbackSubPaths: const <String>['unpassed/scores', 'unpassedScores'],
@@ -610,7 +663,11 @@ class HbuUrpGateway implements EduSystemGateway {
       ),
     ]);
 
-    final merged = _mergeAndOrderGrades(categoryResults);
+    if (categoryResults.any((r) => r.authorized)) {
+      lastGradesAuthorized = true;
+    }
+    final merged =
+        _mergeAndOrderGrades(categoryResults.map((r) => r.grades).toList());
     if (merged.isNotEmpty) {
       _cachedProbedGrades = merged;
       if (semester != null && semester.isNotEmpty) {
@@ -647,6 +704,7 @@ class HbuUrpGateway implements EduSystemGateway {
 
     final fallbackMerged = _mergeAndOrderGrades(fallbackLists);
     if (fallbackMerged.isNotEmpty) {
+      lastGradesAuthorized = true;
       _cachedProbedGrades = fallbackMerged;
       if (semester != null && semester.isNotEmpty) {
         return fallbackMerged.where((g) => g.semester == semester).toList();
@@ -694,8 +752,10 @@ class HbuUrpGateway implements EduSystemGateway {
     // 1. 若已有前端探针注入的权威真实评教，优先直接呈现
     if (_cachedProbedEvaluations != null &&
         _cachedProbedEvaluations!.isNotEmpty) {
+      lastEvaluationsAuthorized = true;
       return _cachedProbedEvaluations!;
     }
+    lastEvaluationsAuthorized = false;
 
     final candidateUrls = [
       '$hbuJwxtBase/student/teachingEvaluation/teachingEvaluation/search',
@@ -705,7 +765,9 @@ class HbuUrpGateway implements EduSystemGateway {
       '$legacyJwxtBase/jxpgXsAction.do?actionType=6',
     ];
 
-    for (final url in candidateUrls) {
+    for (var i = 0; i < candidateUrls.length; i++) {
+      final url = candidateUrls[i];
+      final extra = i > 0 ? _skipExpiredExtra : null;
       try {
         Response<List<int>> response;
         if (url.endsWith('/search')) {
@@ -713,6 +775,7 @@ class HbuUrpGateway implements EduSystemGateway {
             url,
             options: Options(
               responseType: ResponseType.bytes,
+              extra: extra,
               headers: const {
                 'Accept': 'application/json, text/javascript, */*; q=0.01',
                 'X-Requested-With': 'XMLHttpRequest',
@@ -725,6 +788,7 @@ class HbuUrpGateway implements EduSystemGateway {
             url,
             options: Options(
               responseType: ResponseType.bytes,
+              extra: extra,
               headers: const {
                 'Accept': 'text/html,application/xhtml+xml,application/json,*/*',
               },
@@ -736,7 +800,9 @@ class HbuUrpGateway implements EduSystemGateway {
         final bytes = response.data;
         if (bytes != null && bytes.isNotEmpty) {
           final content = _decodeBytes(bytes);
-          if (!_isAuthRedirectHtml(content)) {
+          if (!_isAuthRedirectUri(response.realUri) &&
+              !_isAuthRedirectHtml(content)) {
+            lastEvaluationsAuthorized = true;
             final list = evaluationParser.parseList(content);
             if (list.isNotEmpty) {
               _cachedProbedEvaluations = list;

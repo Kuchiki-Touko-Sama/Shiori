@@ -1,10 +1,17 @@
+import 'dart:async';
+import 'dart:typed_data';
+
 import 'package:cookie_jar/cookie_jar.dart';
+import 'package:dio/dio.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:shiori/core/network/cookie_jar_provider.dart';
 import 'package:shiori/core/network/webview_cookie_bridge.dart';
+import 'package:shiori/core/session/session_keep_alive.dart';
 import 'package:shiori/core/session/session_manager.dart';
+import 'package:shiori/core/session/silent_session_refresher.dart';
 import 'package:shiori/core/storage/secret_store.dart';
 import 'package:shiori/core/storage/shared_preferences_provider.dart';
 import 'package:shiori/core/transport/webvpn_url.dart';
@@ -22,6 +29,58 @@ class _FakeSessionVerifier implements SessionVerifier {
     callCount++;
     return nextResult;
   }
+}
+
+class _FakeSilentSessionRefresher implements SilentSessionRefresher {
+  _FakeSilentSessionRefresher(this.result);
+
+  SilentRenewResult result;
+  Duration delay = Duration.zero;
+  int callCount = 0;
+
+  @override
+  Future<SilentRenewResult> trySilentRenew({
+    required NetworkMode networkMode,
+  }) async {
+    callCount++;
+    if (delay > Duration.zero) {
+      await Future<void>.delayed(delay);
+    }
+    return result;
+  }
+}
+
+class _FakeHeadlessRunner implements HeadlessSsoRunner {
+  _FakeHeadlessRunner(this.outcome);
+
+  SilentRenewOutcome outcome;
+  int callCount = 0;
+
+  @override
+  Future<SilentRenewOutcome> run({
+    required NetworkMode networkMode,
+    required Duration timeout,
+  }) async {
+    callCount++;
+    return outcome;
+  }
+}
+
+class _StubCasDioAdapter implements HttpClientAdapter {
+  _StubCasDioAdapter(this.handler);
+
+  final Future<ResponseBody> Function(RequestOptions options) handler;
+
+  @override
+  Future<ResponseBody> fetch(
+    RequestOptions options,
+    Stream<Uint8List>? requestStream,
+    Future<void>? cancelFuture,
+  ) =>
+      handler(options);
+
+  @override
+  void close({bool force = false}) {}
 }
 
 class _FakeTransport implements WebViewCookieTransport {
@@ -259,5 +318,251 @@ void main() {
       expect(WebVpnUrlRewriter.getValidatedTarget('zhjw.hbu.cn'), isNull);
       expect(await cookieJar.loadForRequest(vpnUri), isEmpty);
     });
+
+    test('冷启动探活 expired 时自动走静默续期，续期成功恢复 authenticated', () async {
+      final vpnUri = Uri.parse('https://v.hbu.cn/');
+      await cookieJar.saveFromResponse(vpnUri, [
+        Cookie('wengine_vpn_ticketv_hbu_cn', 'stale_ticket'),
+      ]);
+      await prefs.setBool('session.had_session', true);
+
+      final fakeRefresher = _FakeSilentSessionRefresher(
+        const SilentRenewResult(
+          outcome: SilentRenewOutcome.renewed,
+          displayName: '赵睿哲',
+          studentId: '20231806007',
+        ),
+      );
+      final customContainer = ProviderContainer(
+        overrides: [
+          sharedPreferencesProvider.overrideWithValue(prefs),
+          cookieJarProvider.overrideWithValue(cookieJar),
+          secretStoreProvider.overrideWithValue(secretStore),
+          sessionVerifierProvider.overrideWithValue(verifier),
+          silentSessionRefresherProvider.overrideWithValue(fakeRefresher),
+          webViewCookieBridgeProvider.overrideWithValue(
+            WebViewCookieBridge(transport: fakeTransport),
+          ),
+        ],
+      );
+      addTearDown(customContainer.dispose);
+
+      verifier.nextResult = const SessionProbeResult(
+        outcome: SessionProbeOutcome.expired,
+      );
+
+      final controller =
+          customContainer.read(sessionControllerProvider.notifier);
+      await controller.checkInitialSession();
+
+      final state = customContainer.read(sessionControllerProvider);
+      expect(fakeRefresher.callCount, 1);
+      expect(state.status, AuthStatus.authenticated);
+      expect(state.displayName, '赵睿哲');
+      expect(state.lastVerifiedTime, isNotNull);
+    });
+
+    test('单飞并发合并：多次并发 trySilentRenew 仅调用一次底层续期引擎', () async {
+      final fakeRefresher = _FakeSilentSessionRefresher(
+        const SilentRenewResult(
+          outcome: SilentRenewOutcome.renewed,
+          displayName: '赵睿哲',
+        ),
+      )..delay = const Duration(milliseconds: 20);
+
+      final customContainer = ProviderContainer(
+        overrides: [
+          sharedPreferencesProvider.overrideWithValue(prefs),
+          cookieJarProvider.overrideWithValue(cookieJar),
+          secretStoreProvider.overrideWithValue(secretStore),
+          sessionVerifierProvider.overrideWithValue(verifier),
+          silentSessionRefresherProvider.overrideWithValue(fakeRefresher),
+          webViewCookieBridgeProvider.overrideWithValue(
+            WebViewCookieBridge(transport: fakeTransport),
+          ),
+        ],
+      );
+      addTearDown(customContainer.dispose);
+
+      final controller =
+          customContainer.read(sessionControllerProvider.notifier);
+      final results = await Future.wait([
+        controller.trySilentRenew(),
+        controller.trySilentRenew(),
+        controller.trySilentRenew(),
+      ]);
+
+      expect(results, [true, true, true]);
+      expect(fakeRefresher.callCount, 1);
+      expect(
+        customContainer.read(sessionControllerProvider).status,
+        AuthStatus.authenticated,
+      );
+    });
+
+    test('ensureFreshSession 在节流窗口内不重复发包，超时或唤醒后正常核验', () async {
+      final controller = container.read(sessionControllerProvider.notifier);
+      verifier.nextResult = const SessionProbeResult(
+        outcome: SessionProbeOutcome.valid,
+        displayName: '赵睿哲',
+      );
+      await controller.markAuthenticated(studentId: '20231806007');
+      final initialCalls = verifier.callCount;
+
+      // 3 分钟节流期内调用应跳过探活
+      await controller.ensureFreshSession();
+      expect(verifier.callCount, initialCalls);
+
+      // 强制保活应发送一次探活
+      await controller.keepAlivePing();
+      expect(verifier.callCount, initialCalls + 1);
+    });
+
+    test('SessionKeepAliveService 前后台切换正确启停保活并触发唤醒检查', () async {
+      var resumeCount = 0;
+      var pingCount = 0;
+      final service = SessionKeepAliveService(
+        keepAliveInterval: const Duration(milliseconds: 40),
+        onKeepAlivePing: () async => pingCount++,
+        onResumeCheck: (_) async => resumeCount++,
+      )..start();
+      addTearDown(service.dispose);
+
+      await Future<void>.delayed(const Duration(milliseconds: 60));
+      expect(pingCount, greaterThanOrEqualTo(1));
+
+      // 进入后台暂停后不再触发前台保活
+      service.handleLifecycleChanged(AppLifecycleState.paused);
+      final pausedCount = pingCount;
+      await Future<void>.delayed(const Duration(milliseconds: 65));
+      expect(pingCount, pausedCount);
+
+      // 切回前台触发一次唤醒检查
+      service.handleLifecycleChanged(AppLifecycleState.resumed);
+      expect(resumeCount, 1);
+    });
+
+    test('HbuSilentSessionRefresher Tier A 使用公网 CASTGC 免密换票且跳过 WebVPN 改写',
+        () async {
+      await cookieJar.saveFromResponse(
+        Uri.parse('https://cas.hbu.edu.cn/lyuapServer/'),
+        [
+          Cookie('CASTGC', 'TGT-valid-72h')
+            ..domain = 'cas.hbu.edu.cn'
+            ..path = '/lyuapServer',
+        ],
+      );
+
+      final visitedPaths = <String>[];
+      var urpReady = false;
+      final dio = Dio()
+        ..httpClientAdapter = _StubCasDioAdapter((options) async {
+          visitedPaths.add(options.path);
+          if (options.path.contains('/lyuapServer/v1/tickets/TGT-valid-72h')) {
+            return ResponseBody.fromString('ST-987654-CAS', 200);
+          }
+          if (options.path.contains('ticket=ST-987654-CAS')) {
+            urpReady = true;
+          }
+          return ResponseBody.fromString('<html>ok</html>', 200);
+        });
+
+      final localVerifier = _FakeSessionVerifier(
+        const SessionProbeResult(outcome: SessionProbeOutcome.expired),
+      );
+      final runner = _FakeHeadlessRunner(SilentRenewOutcome.renewed);
+
+      // 使用拦截器验证 skipWebVpnRewriteKey 生效
+      dio.interceptors.add(
+        InterceptorsWrapper(
+          onRequest: (options, handler) {
+            if (options.path.contains('cas.hbu.edu.cn')) {
+              expect(
+                options.extra['shiori_skip_webvpn_rewrite'],
+                isTrue,
+              );
+            }
+            if (urpReady && options.path.contains('/login')) {
+              localVerifier.nextResult = const SessionProbeResult(
+                outcome: SessionProbeOutcome.valid,
+                displayName: '赵睿哲',
+              );
+            }
+            handler.next(options);
+          },
+        ),
+      );
+
+      final refresher = HbuSilentSessionRefresher(
+        dio: dio,
+        cookieJar: cookieJar,
+        cookieBridge: WebViewCookieBridge(transport: fakeTransport),
+        verifier: localVerifier,
+        headlessRunner: runner,
+      );
+
+      final res = await refresher.trySilentRenew(networkMode: NetworkMode.webVpn);
+      expect(res.outcome, SilentRenewOutcome.renewed);
+      expect(res.displayName, '赵睿哲');
+      expect(
+        visitedPaths.any((p) => p.contains('/v1/tickets/TGT-valid-72h')),
+        isTrue,
+      );
+      // Tier A 已经成功，不应浪费资源启动 Tier B 隐式 WebView
+      expect(runner.callCount, 0);
+    });
+
+    test('HbuSilentSessionRefresher Tier A 无法直接恢复时无缝降级至 Tier B 隐式 WebView',
+        () async {
+      await cookieJar.saveFromResponse(
+        Uri.parse('https://v.hbu.cn/'),
+        [Cookie('wengine_vpn_ticketv_hbu_cn', 'old_tok')],
+      );
+
+      final dio = Dio()
+        ..httpClientAdapter = _StubCasDioAdapter((_) async {
+          return ResponseBody.fromString('<html>login</html>', 200);
+        });
+
+      var renewCompleted = false;
+      final localVerifier = _FakeSessionVerifier(
+        const SessionProbeResult(outcome: SessionProbeOutcome.expired),
+      );
+
+      final runner = _FakeHeadlessRunner(SilentRenewOutcome.renewed);
+      final refresher = HbuSilentSessionRefresher(
+        dio: dio,
+        cookieJar: cookieJar,
+        cookieBridge: WebViewCookieBridge(transport: fakeTransport),
+        verifier: _CallbackVerifier(() {
+          if (runner.callCount > 0 && !renewCompleted) {
+            renewCompleted = true;
+            return const SessionProbeResult(
+              outcome: SessionProbeOutcome.valid,
+              displayName: '赵睿哲',
+            );
+          }
+          return localVerifier.nextResult;
+        }),
+        headlessRunner: runner,
+      );
+
+      final res = await refresher.trySilentRenew(networkMode: NetworkMode.webVpn);
+      expect(runner.callCount, 1);
+      expect(res.outcome, SilentRenewOutcome.renewed);
+      expect(res.displayName, '赵睿哲');
+    });
   });
+}
+
+class _CallbackVerifier implements SessionVerifier {
+  _CallbackVerifier(this.fn);
+
+  final SessionProbeResult Function() fn;
+
+  @override
+  Future<SessionProbeResult> verifyAndRefresh({
+    required NetworkMode networkMode,
+  }) async =>
+      fn();
 }

@@ -168,9 +168,11 @@ class _AccountCard extends ConsumerWidget {
     }
 
     if (session.isAuthenticated) {
-      final loginTimeStr = session.lastLoginTime != null
-          ? DateFormat('MM-dd HH:mm').format(session.lastLoginTime!)
-          : '刚刚';
+      final verifiedTimeStr = session.lastVerifiedTime != null
+          ? DateFormat('HH:mm').format(session.lastVerifiedTime!)
+          : (session.lastLoginTime != null
+              ? DateFormat('MM-dd HH:mm').format(session.lastLoginTime!)
+              : '刚刚');
       final idPrefix =
           (session.studentId != null && session.studentId!.isNotEmpty)
               ? '学号 ${session.studentId} · '
@@ -196,7 +198,7 @@ class _AccountCard extends ConsumerWidget {
                       style: Theme.of(context).textTheme.titleMedium,
                     ),
                     Text(
-                      '$idPrefix会话已核验 · $loginTimeStr 登录',
+                      '$idPrefix前台自动保活中 · 最近核验 $verifiedTimeStr',
                       style: Theme.of(context)
                           .textTheme
                           .bodySmall
@@ -204,6 +206,19 @@ class _AccountCard extends ConsumerWidget {
                     ),
                   ],
                 ),
+              ),
+              IconButton(
+                tooltip: '立即保活核验',
+                icon: const Icon(Icons.sync_rounded),
+                onPressed: session.isSilentRenewing
+                    ? null
+                    : () {
+                        unawaited(
+                          ref
+                              .read(sessionControllerProvider.notifier)
+                              .ensureFreshSession(forceProbe: true),
+                        );
+                      },
               ),
               OutlinedButton(
                 onPressed: () => _confirmLogout(context, ref),
@@ -280,11 +295,13 @@ class _AccountCard extends ConsumerWidget {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      '${session.username ?? '用户'}（会话已过期）',
+                      '${session.username ?? '用户'}（会话休眠）',
                       style: Theme.of(context).textTheme.titleMedium,
                     ),
                     Text(
-                      '请重新登录以同步最新课表与成绩（已保留设备信任）',
+                      session.isSilentRenewing
+                          ? '正在尝试后台无感续期（本地缓存仍可查看）...'
+                          : '本地缓存仍可查看；可先点重连尝试免密续期',
                       style: Theme.of(context)
                           .textTheme
                           .bodySmall
@@ -293,6 +310,25 @@ class _AccountCard extends ConsumerWidget {
                   ],
                 ),
               ),
+              TextButton(
+                onPressed: session.isSilentRenewing
+                    ? null
+                    : () {
+                        unawaited(
+                          ref
+                              .read(sessionControllerProvider.notifier)
+                              .ensureFreshSession(forceProbe: true),
+                        );
+                      },
+                child: session.isSilentRenewing
+                    ? const SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Text('重连'),
+              ),
+              const SizedBox(width: 4),
               FilledButton(
                 onPressed: () => context.push('/login'),
                 child: const Text('重登'),
@@ -396,8 +432,8 @@ class _CredentialStatusCardState extends ConsumerState<_CredentialStatusCard> {
         title: const Text('本地凭据与设备信任'),
         subtitle: Text(
           hasSaved
-              ? '已加密保存学号 ${creds!.username} 与 CAS 密码，重登可自动预填'
-              : '未保存密码（可随时在登录页勾选加密保存）',
+              ? '已加密保存学号 ${creds!.username} 与 CAS 密码；公网 CAS 设备信任与前台保活已启用'
+              : '未保存密码；已启用公网 CAS 设备信任与前台保活（重登时建议勾选记住密码）',
         ),
         trailing: hasSaved
             ? TextButton(

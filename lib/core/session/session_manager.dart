@@ -5,11 +5,14 @@ import 'dart:io';
 import 'package:dio/dio.dart';
 import 'package:fast_gbk/fast_gbk.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:shiori/core/calendar/semester_week.dart';
 import 'package:shiori/core/network/cookie_jar_provider.dart';
 import 'package:shiori/core/network/dio_client.dart';
 import 'package:shiori/core/network/webview_cookie_bridge.dart';
 import 'package:shiori/core/network/webvpn_interceptor.dart';
+import 'package:shiori/core/session/silent_session_refresher.dart';
+import 'package:shiori/core/storage/academic_cache.dart';
 import 'package:shiori/core/storage/secret_store.dart';
 import 'package:shiori/core/storage/shared_preferences_provider.dart';
 import 'package:shiori/core/transport/webvpn_url.dart';
@@ -207,6 +210,7 @@ class SessionState {
     this.lastLoginTime,
     this.lastVerifiedTime,
     this.errorMessage,
+    this.isSilentRenewing = false,
   });
 
   final AuthStatus status;
@@ -221,6 +225,9 @@ class SessionState {
   final DateTime? lastLoginTime;
   final DateTime? lastVerifiedTime;
   final String? errorMessage;
+
+  /// 是否正在后台执行无感续期（不阻断页面与离线缓存浏览）
+  final bool isSilentRenewing;
 
   bool get isAuthenticated => status == AuthStatus.authenticated;
   bool get isOfflineCached => status == AuthStatus.offlineCached;
@@ -250,6 +257,7 @@ class SessionState {
     bool clearVerifiedTime = false,
     String? errorMessage,
     bool clearErrorMessage = false,
+    bool? isSilentRenewing,
   }) {
     return SessionState(
       status: status ?? this.status,
@@ -263,6 +271,7 @@ class SessionState {
           : (lastVerifiedTime ?? this.lastVerifiedTime),
       errorMessage:
           clearErrorMessage ? null : (errorMessage ?? this.errorMessage),
+      isSilentRenewing: isSilentRenewing ?? this.isSilentRenewing,
     );
   }
 }
@@ -277,19 +286,40 @@ class SessionController extends Notifier<SessionState> {
   static const String _kKeyLegacyIsAuth = 'session.is_authenticated';
   static const String _kKeyLastLogin = 'session.last_login_iso';
 
+  Completer<SilentRenewResult>? _silentRenewCompleter;
+
   @override
   SessionState build() {
+    ref.onDispose(() {
+      _silentRenewCompleter = null;
+    });
     unawaited(Future.microtask(checkInitialSession));
-    return const SessionState();
+
+    final prefs = ref.read(sharedPreferencesProvider);
+    final modeStr = prefs.getString(_kKeyNetworkMode);
+    final networkMode = modeStr == NetworkMode.direct.name
+        ? NetworkMode.direct
+        : NetworkMode.webVpn;
+    final lastLoginRaw = prefs.getString(_kKeyLastLogin);
+    return SessionState(
+      studentId: prefs.getString(_kKeyStudentId),
+      displayName: prefs.getString(_kKeyDisplayName) ??
+          prefs.getString(_kKeyLegacyUsername),
+      networkMode: networkMode,
+      lastLoginTime:
+          lastLoginRaw != null ? DateTime.tryParse(lastLoginRaw) : null,
+    );
   }
 
-  /// 检查本地 Cookie 并通过真实探活确认会话状态。
+  /// 检查本地 Cookie 并通过真实探活确认会话状态；若会话休眠则尝试一次静默续期。
   Future<void> checkInitialSession() async {
+    if (!ref.mounted) return;
     final prefs = ref.read(sharedPreferencesProvider);
     final secretStore = ref.read(secretStoreProvider);
 
     final savedStudentId = prefs.getString(_kKeyStudentId) ??
         await secretStore.readUsername();
+    if (!ref.mounted) return;
     final savedDisplayName =
         prefs.getString(_kKeyDisplayName) ?? prefs.getString(_kKeyLegacyUsername);
     final hadSession = (prefs.getBool(_kKeyHadSession) ?? false) ||
@@ -313,6 +343,7 @@ class SessionController extends Notifier<SessionState> {
     );
 
     final hasAnyCookie = await _hasCandidateCookies();
+    if (!ref.mounted) return;
     if (!hasAnyCookie) {
       state = state.copyWith(
         status: hadSession ? AuthStatus.expired : AuthStatus.unauthenticated,
@@ -322,27 +353,16 @@ class SessionController extends Notifier<SessionState> {
 
     final verifier = ref.read(sessionVerifierProvider);
     final probe = await verifier.verifyAndRefresh(networkMode: networkMode);
+    if (!ref.mounted) return;
 
     switch (probe.outcome) {
       case SessionProbeOutcome.valid:
-        final resolvedName = probe.displayName ?? savedDisplayName;
-        final resolvedId = probe.studentId ?? savedStudentId;
-        if (probe.currentWeek != null) {
-          SemesterWeekHelper.saveObservedWeek(prefs, probe.currentWeek!);
-        }
-        if (resolvedName != null && resolvedName.isNotEmpty) {
-          await prefs.setString(_kKeyDisplayName, resolvedName);
-        }
-        await prefs.setBool(_kKeyHadSession, true);
-        await prefs.remove(_kKeyLegacyIsAuth);
-        WebVpnInterceptor.markAuthenticatedNow();
-
-        state = state.copyWith(
-          status: AuthStatus.authenticated,
-          studentId: resolvedId,
-          displayName: resolvedName,
-          lastVerifiedTime: DateTime.now(),
-          clearErrorMessage: true,
+        await _applyValidProbeResult(
+          prefs,
+          probe,
+          savedStudentId: savedStudentId,
+          savedDisplayName: savedDisplayName,
+          networkMode: networkMode,
         );
       case SessionProbeOutcome.offline:
         state = state.copyWith(
@@ -350,12 +370,205 @@ class SessionController extends Notifier<SessionState> {
           errorMessage: probe.message,
         );
       case SessionProbeOutcome.expired:
+        final renewResult = await _executeSilentRenew(
+          networkMode: networkMode,
+          savedStudentId: savedStudentId,
+          savedDisplayName: savedDisplayName,
+        );
+        if (!ref.mounted) return;
+        if (renewResult.outcome == SilentRenewOutcome.renewed) {
+          return;
+        }
+        if (renewResult.outcome == SilentRenewOutcome.offline) {
+          state = state.copyWith(
+            status: AuthStatus.offlineCached,
+            errorMessage: renewResult.message,
+          );
+          return;
+        }
         await prefs.setBool(_kKeyHadSession, hadSession);
         await prefs.remove(_kKeyLegacyIsAuth);
+        if (!ref.mounted) return;
         state = state.copyWith(
           status: hadSession ? AuthStatus.expired : AuthStatus.unauthenticated,
         );
     }
+  }
+
+  Future<void> _applyValidProbeResult(
+    SharedPreferences prefs,
+    SessionProbeResult probe, {
+    String? savedStudentId,
+    String? savedDisplayName,
+    NetworkMode? networkMode,
+  }) async {
+    if (!ref.mounted) return;
+    final resolvedName = probe.displayName ?? savedDisplayName ?? state.displayName;
+    final resolvedId = probe.studentId ?? savedStudentId ?? state.studentId;
+    if (probe.currentWeek != null) {
+      SemesterWeekHelper.saveObservedWeek(prefs, probe.currentWeek!);
+    }
+    if (resolvedName != null && resolvedName.isNotEmpty) {
+      await prefs.setString(_kKeyDisplayName, resolvedName);
+    }
+    await prefs.setBool(_kKeyHadSession, true);
+    await prefs.remove(_kKeyLegacyIsAuth);
+    WebVpnInterceptor.markAuthenticatedNow();
+    if (!ref.mounted) return;
+
+    state = state.copyWith(
+      status: AuthStatus.authenticated,
+      studentId: resolvedId,
+      displayName: resolvedName,
+      networkMode: networkMode ?? state.networkMode,
+      lastVerifiedTime: DateTime.now(),
+      isSilentRenewing: false,
+      clearErrorMessage: true,
+    );
+  }
+
+  /// 尝试单飞（single-flight）静默续期；若成功则恢复 `authenticated` 并返回 `true`。
+  Future<bool> trySilentRenew() async {
+    final result = await _executeSilentRenew(networkMode: state.networkMode);
+    if (!ref.mounted) return false;
+    if (result.outcome == SilentRenewOutcome.offline) {
+      state = state.copyWith(
+        status: AuthStatus.offlineCached,
+        isSilentRenewing: false,
+        errorMessage: result.message,
+      );
+      return false;
+    }
+    return result.outcome == SilentRenewOutcome.renewed;
+  }
+
+  Future<SilentRenewResult> _executeSilentRenew({
+    required NetworkMode networkMode,
+    String? savedStudentId,
+    String? savedDisplayName,
+  }) async {
+    final existing = _silentRenewCompleter;
+    if (existing != null) {
+      return await existing.future;
+    }
+
+    final completer = Completer<SilentRenewResult>();
+    _silentRenewCompleter = completer;
+    if (!ref.mounted) {
+      const cancelled = SilentRenewResult(
+        outcome: SilentRenewOutcome.requiresInteractiveAuth,
+      );
+      completer.complete(cancelled);
+      _silentRenewCompleter = null;
+      return cancelled;
+    }
+    state = state.copyWith(isSilentRenewing: true);
+
+    try {
+      final refresher = ref.read(silentSessionRefresherProvider);
+      final result = await refresher.trySilentRenew(networkMode: networkMode);
+      if (!ref.mounted) {
+        if (!completer.isCompleted) completer.complete(result);
+        return result;
+      }
+
+      if (result.outcome == SilentRenewOutcome.renewed) {
+        final prefs = ref.read(sharedPreferencesProvider);
+        await _applyValidProbeResult(
+          prefs,
+          SessionProbeResult(
+            outcome: SessionProbeOutcome.valid,
+            displayName: result.displayName,
+            studentId: result.studentId,
+            currentWeek: result.currentWeek,
+            message: result.message,
+          ),
+          savedStudentId: savedStudentId,
+          savedDisplayName: savedDisplayName,
+          networkMode: networkMode,
+        );
+      } else {
+        state = state.copyWith(isSilentRenewing: false);
+      }
+
+      if (!completer.isCompleted) {
+        completer.complete(result);
+      }
+      return result;
+    } on Exception {
+      if (ref.mounted) {
+        state = state.copyWith(isSilentRenewing: false);
+      }
+      const fallback = SilentRenewResult(
+        outcome: SilentRenewOutcome.requiresInteractiveAuth,
+      );
+      if (!completer.isCompleted) {
+        completer.complete(fallback);
+      }
+      return fallback;
+    } finally {
+      if (identical(_silentRenewCompleter, completer)) {
+        _silentRenewCompleter = null;
+      }
+    }
+  }
+
+  /// 前台唤醒或手动触发轻量会话核验：若最近刚核验过则节流跳过，若发现休眠则先走静默续期。
+  Future<void> ensureFreshSession({
+    bool forceProbe = false,
+    Duration minInterval = const Duration(minutes: 3),
+  }) async {
+    if (!ref.mounted) return;
+    if (state.status == AuthStatus.unauthenticated ||
+        state.status == AuthStatus.checking ||
+        state.status == AuthStatus.authenticating) {
+      return;
+    }
+
+    if (!forceProbe &&
+        state.status == AuthStatus.authenticated &&
+        state.lastVerifiedTime != null &&
+        DateTime.now().difference(state.lastVerifiedTime!) < minInterval) {
+      return;
+    }
+
+    final verifier = ref.read(sessionVerifierProvider);
+    final probe =
+        await verifier.verifyAndRefresh(networkMode: state.networkMode);
+    if (!ref.mounted) return;
+
+    switch (probe.outcome) {
+      case SessionProbeOutcome.valid:
+        final prefs = ref.read(sharedPreferencesProvider);
+        await _applyValidProbeResult(prefs, probe);
+      case SessionProbeOutcome.offline:
+        state = state.copyWith(
+          status: AuthStatus.offlineCached,
+          isSilentRenewing: false,
+          errorMessage: probe.message,
+        );
+      case SessionProbeOutcome.expired:
+        final renewResult =
+            await _executeSilentRenew(networkMode: state.networkMode);
+        if (!ref.mounted) return;
+        if (renewResult.outcome == SilentRenewOutcome.renewed) {
+          return;
+        }
+        if (renewResult.outcome == SilentRenewOutcome.offline) {
+          state = state.copyWith(
+            status: AuthStatus.offlineCached,
+            errorMessage: renewResult.message,
+          );
+          return;
+        }
+        markExpired(message: '会话休眠，请重连或重新认证（本地缓存仍可读）');
+    }
+  }
+
+  /// 前台定时保活：仅当当前已登录时刷新 WebVPN 与 URP 服务端空闲过期计时器。
+  Future<void> keepAlivePing() async {
+    if (state.status != AuthStatus.authenticated) return;
+    await ensureFreshSession(forceProbe: true);
   }
 
   Future<bool> _hasCandidateCookies() async {
@@ -366,6 +579,7 @@ class SessionController extends Notifier<SessionState> {
       Uri.parse('http://zhjw.hbu.cn/'),
       Uri.parse('https://cas.hbu.edu.cn/'),
       Uri.parse('https://cas.hbu.edu.cn/lyuapServer/'),
+      Uri.parse('https://eportal.hbu.edu.cn/'),
     ];
     for (final uri in origins) {
       final cookies = await cookieJar.loadForRequest(uri);
@@ -476,6 +690,7 @@ class SessionController extends Notifier<SessionState> {
     if (switchAccount) {
       await cookieBridge.clearAllCookies();
       await secretStore.clearCredentials();
+      await ref.read(academicCacheProvider).clearAll();
       await prefs.remove(_kKeyStudentId);
       WebVpnUrlRewriter.clearValidatedSegments(clearPersisted: true);
 
@@ -485,6 +700,7 @@ class SessionController extends Notifier<SessionState> {
       );
     } else {
       await cookieBridge.clearSessionCookies();
+      await cookieBridge.expireCasTickets();
       final remember = await secretStore.isRememberPassword();
       if (!remember) {
         await secretStore.clearPasswordOnly();

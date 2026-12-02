@@ -1,8 +1,14 @@
 import 'dart:convert';
 
+import 'package:cookie_jar/cookie_jar.dart';
 import 'package:dio/dio.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:shiori/core/network/cookie_jar_provider.dart';
+import 'package:shiori/core/network/dio_client.dart';
 import 'package:shiori/core/network/webvpn_interceptor.dart';
+import 'package:shiori/core/storage/shared_preferences_provider.dart';
 import 'package:shiori/core/transport/webvpn_url.dart';
 
 void main() {
@@ -64,7 +70,7 @@ void main() {
       expect(options.path, vpnUrl);
     });
 
-    test('重定向到 /login 触发 onSessionExpired 回调', () {
+    test('重定向到 /login 触发 onSessionExpired 回调', () async {
       var expiredTriggered = false;
       final interceptor = WebVpnInterceptor(
         rewriter: rewriter,
@@ -79,12 +85,12 @@ void main() {
         data: '<html>登录页</html>',
       );
 
-      interceptor.onResponse(response, ResponseInterceptorHandler());
+      await interceptor.onResponse(response, ResponseInterceptorHandler());
 
       expect(expiredTriggered, isTrue);
     });
 
-    test('响应内容包含未登录关键字触发 onSessionExpired', () {
+    test('响应内容包含未登录关键字触发 onSessionExpired', () async {
       var expiredTriggered = false;
       final interceptor = WebVpnInterceptor(
         rewriter: rewriter,
@@ -100,12 +106,12 @@ void main() {
         data: '<div>错误：您尚未登录，请重新认证</div>',
       );
 
-      interceptor.onResponse(response, ResponseInterceptorHandler());
+      await interceptor.onResponse(response, ResponseInterceptorHandler());
 
       expect(expiredTriggered, isTrue);
     });
 
-    test('在认证成功过渡保护期内不触发 onSessionExpired', () {
+    test('在认证成功过渡保护期内不触发 onSessionExpired', () async {
       var expiredTriggered = false;
       final interceptor = WebVpnInterceptor(
         rewriter: rewriter,
@@ -123,7 +129,7 @@ void main() {
         data: '<html>登录页</html>',
       );
 
-      interceptor.onResponse(response, ResponseInterceptorHandler());
+      await interceptor.onResponse(response, ResponseInterceptorHandler());
 
       expect(expiredTriggered, isFalse);
     });
@@ -147,7 +153,8 @@ void main() {
       );
     });
 
-    test('重定向至 cas.hbu.edu.cn/lyuapServer/login 触发 onSessionExpired', () {
+    test('重定向至 cas.hbu.edu.cn/lyuapServer/login 触发 onSessionExpired',
+        () async {
       var expiredTriggered = false;
       final interceptor = WebVpnInterceptor(
         rewriter: rewriter,
@@ -162,11 +169,12 @@ void main() {
         data: '<html>统一身份认证</html>',
       );
 
-      interceptor.onResponse(response, ResponseInterceptorHandler());
+      await interceptor.onResponse(response, ResponseInterceptorHandler());
       expect(expiredTriggered, isTrue);
     });
 
-    test('WebVPN 代理下的 CAS 响应与字节流(List<int>) CAS 表单均触发过期检测', () {
+    test('WebVPN 代理下的 CAS 响应与字节流(List<int>) CAS 表单均触发过期检测',
+        () async {
       var count = 0;
       final interceptor = WebVpnInterceptor(
         rewriter: rewriter,
@@ -182,7 +190,7 @@ void main() {
         data: utf8.encode('<html>统一身份认证 请输入算术答案</html>'),
       );
 
-      interceptor.onResponse(proxiedCasResp, ResponseInterceptorHandler());
+      await interceptor.onResponse(proxiedCasResp, ResponseInterceptorHandler());
       expect(count, 1);
 
       // 探活请求携带 skipExpiredCallbackKey 时不重复触发全局回调
@@ -193,8 +201,95 @@ void main() {
         ),
         data: utf8.encode('<html>WEBVPN资源访问系统</html>'),
       );
-      interceptor.onResponse(probeResp, ResponseInterceptorHandler());
+      await interceptor.onResponse(probeResp, ResponseInterceptorHandler());
       expect(count, 1);
     });
+
+    test('skipWebVpnRewriteKey 在 WebVPN 模式下保持公网 CAS URL 不被代理改写', () {
+      final interceptor = WebVpnInterceptor(
+        rewriter: rewriter,
+        isWebVpnMode: () => true,
+      );
+      const casUrl = 'https://cas.hbu.edu.cn/lyuapServer/v1/tickets/TGT-1';
+      final options = RequestOptions(
+        path: casUrl,
+        extra: const {WebVpnInterceptor.skipWebVpnRewriteKey: true},
+      );
+
+      interceptor.onRequest(options, RequestInterceptorHandler());
+      expect(options.path, casUrl);
+    });
+
+    test('Dio Client User-Agent 与 WebView UA 严格一致且移除 Shiori/1.0 尾标', () async {
+      SharedPreferences.setMockInitialValues(<String, Object>{});
+      final prefs = await SharedPreferences.getInstance();
+      final container = ProviderContainer(
+        overrides: [
+          sharedPreferencesProvider.overrideWithValue(prefs),
+          cookieJarProvider.overrideWithValue(CookieJar()),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      final dio = container.read(dioClientProvider);
+      final ua = dio.options.headers['User-Agent'] as String?;
+      expect(ua, kAppBrowserUserAgent);
+      expect(ua, isNot(contains('Shiori/1.0')));
+    });
+
+    test('遇到登录跳转时先尝试静默续期并成功重放原请求而不误报过期', () async {
+      var expiredCount = 0;
+      var renewCount = 0;
+      var retryCount = 0;
+
+      final interceptor = WebVpnInterceptor(
+        rewriter: rewriter,
+        isWebVpnMode: () => true,
+        onSessionExpired: () => expiredCount++,
+        onTrySilentRenew: () async {
+          renewCount++;
+          return true;
+        },
+        retryRequest: (options) async {
+          retryCount++;
+          // 验证已剥离旧 cookie header 并标记不死循环
+          expect(options.headers.containsKey('cookie'), isFalse);
+          expect(options.extra['shiori_retried_after_renew'], isTrue);
+          return Response<dynamic>(
+            requestOptions: options,
+            data: '<html>URP课程表正文</html>',
+            statusCode: 200,
+          );
+        },
+      );
+
+      final expiredResp = Response<dynamic>(
+        requestOptions: RequestOptions(
+          path: 'https://v.hbu.cn/https/test/index',
+          headers: <String, dynamic>{'cookie': 'JSESSIONID=expired'},
+        ),
+        data: utf8.encode('<html>WEBVPN资源访问系统</html>'),
+      );
+
+      final handler = _RecordingResponseHandler();
+      await interceptor.onResponse(expiredResp, handler);
+
+      expect(renewCount, 1);
+      expect(retryCount, 1);
+      expect(expiredCount, 0);
+      expect(handler.resolvedResponse?.data, '<html>URP课程表正文</html>');
+    });
   });
+}
+
+class _RecordingResponseHandler extends ResponseInterceptorHandler {
+  Response<dynamic>? resolvedResponse;
+
+  @override
+  void resolve(
+    Response<dynamic> response, [
+    bool callFollowingResponseInterceptor = false,
+  ]) {
+    resolvedResponse = response;
+  }
 }

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shiori/core/session/session_manager.dart';
+import 'package:shiori/core/storage/academic_cache.dart';
 import 'package:shiori/data/gateway/hbu_urp_gateway.dart';
 import 'package:shiori/data/models/evaluation.dart';
 
@@ -11,6 +12,7 @@ class EvaluationState {
     this.isSubmitting = false,
     this.evaluations = const [],
     this.currentEvaluatingIndex,
+    this.lastSyncedAt,
     this.errorMessage,
     this.lastSuccessCount,
   });
@@ -19,6 +21,7 @@ class EvaluationState {
   final bool isSubmitting;
   final List<EvaluationItem> evaluations;
   final int? currentEvaluatingIndex;
+  final DateTime? lastSyncedAt;
   final String? errorMessage;
   final int? lastSuccessCount;
 
@@ -38,6 +41,7 @@ class EvaluationState {
     List<EvaluationItem>? evaluations,
     int? currentEvaluatingIndex,
     bool clearEvaluatingIndex = false,
+    DateTime? lastSyncedAt,
     String? errorMessage,
     int? lastSuccessCount,
   }) {
@@ -48,6 +52,7 @@ class EvaluationState {
       currentEvaluatingIndex: clearEvaluatingIndex
           ? null
           : (currentEvaluatingIndex ?? this.currentEvaluatingIndex),
+      lastSyncedAt: lastSyncedAt ?? this.lastSyncedAt,
       errorMessage: errorMessage,
       lastSuccessCount: lastSuccessCount ?? this.lastSuccessCount,
     );
@@ -62,17 +67,50 @@ class EvaluationController extends Notifier<EvaluationState> {
       if (prev?.status != AuthStatus.authenticated &&
           next.status == AuthStatus.authenticated) {
         unawaited(loadEvaluations(forceRefresh: true));
+      } else if (prev?.status != AuthStatus.unauthenticated &&
+          next.status == AuthStatus.unauthenticated &&
+          ref
+                  .read(academicCacheProvider)
+                  .readEvaluations(studentId: next.studentId) ==
+              null) {
+        state = state.copyWith(evaluations: const <EvaluationItem>[]);
       }
     });
+
+    final studentId = ref.read(sessionControllerProvider).studentId;
+    final persisted =
+        ref.read(academicCacheProvider).readEvaluations(studentId: studentId);
+
     unawaited(Future.microtask(loadEvaluations));
-    return const EvaluationState();
+    return EvaluationState(
+      evaluations: persisted?.items ?? const <EvaluationItem>[],
+      lastSyncedAt: persisted?.syncedAt,
+    );
   }
 
   /// 加载评教任务列表
   Future<void> loadEvaluations({bool forceRefresh = false}) async {
+    final gateway = ref.read(hbuUrpGatewayProvider);
+    final session = ref.read(sessionControllerProvider);
+
     if (forceRefresh) {
       HbuUrpGateway.clearProbedEvaluations();
+      if (gateway is HbuUrpGateway && !session.isAuthenticated) {
+        await ref
+            .read(sessionControllerProvider.notifier)
+            .ensureFreshSession(forceProbe: true);
+        if (!ref.mounted) return;
+      }
     }
+
+    final currentSession = ref.read(sessionControllerProvider);
+    if (gateway is HbuUrpGateway &&
+        !forceRefresh &&
+        state.evaluations.isNotEmpty &&
+        !currentSession.isAuthenticated) {
+      return;
+    }
+
     final cached = forceRefresh ? null : HbuUrpGateway.cachedProbedEvaluations;
     if (cached != null) {
       state = state.copyWith(
@@ -80,17 +118,36 @@ class EvaluationController extends Notifier<EvaluationState> {
         isLoading: false,
       );
     } else {
-      state = state.copyWith(isLoading: true);
+      state = state.copyWith(isLoading: state.evaluations.isEmpty);
     }
 
     try {
-      final gateway = ref.read(hbuUrpGatewayProvider);
       final list = await gateway.getEvaluations();
-      state = state.copyWith(
-        isLoading: false,
-        evaluations: list,
-      );
+      if (!ref.mounted) return;
+      final authorized =
+          gateway is! HbuUrpGateway || gateway.lastEvaluationsAuthorized;
+      if (authorized && (list.isNotEmpty || state.evaluations.isEmpty)) {
+        final now = DateTime.now();
+        await ref.read(academicCacheProvider).saveEvaluations(
+              evaluations: list,
+              studentId: ref.read(sessionControllerProvider).studentId,
+              syncedAt: now,
+            );
+        if (!ref.mounted) return;
+        state = state.copyWith(
+          isLoading: false,
+          evaluations: list,
+          lastSyncedAt: now,
+        );
+      } else {
+        state = state.copyWith(
+          isLoading: false,
+          evaluations:
+              state.evaluations.isEmpty ? list : state.evaluations,
+        );
+      }
     } on Exception catch (e) {
+      if (!ref.mounted) return;
       state = state.copyWith(
         isLoading: false,
         errorMessage: '加载评教列表失败: $e',

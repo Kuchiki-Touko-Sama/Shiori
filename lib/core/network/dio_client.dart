@@ -6,6 +6,11 @@ import 'package:shiori/core/network/webvpn_interceptor.dart';
 import 'package:shiori/core/session/session_manager.dart';
 import 'package:shiori/core/transport/webvpn_url.dart';
 
+/// 全局统一的移动端浏览器 User-Agent（Dio 与 WebView 严格保持一致，避免指纹不一致触发 CAS/网关踢出）。
+const String kAppBrowserUserAgent =
+    'Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 '
+    '(KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36';
+
 /// 全局 Dio 客户端 Provider。
 ///
 /// 具备能力：
@@ -22,9 +27,7 @@ final dioClientProvider = Provider<Dio>((ref) {
       receiveTimeout: const Duration(seconds: 15),
       sendTimeout: const Duration(seconds: 15),
       headers: <String, dynamic>{
-        'User-Agent':
-            'Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 '
-            '(KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36 Shiori/1.0',
+        'User-Agent': kAppBrowserUserAgent,
         'Accept':
             'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
         'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
@@ -40,6 +43,9 @@ final dioClientProvider = Provider<Dio>((ref) {
       rewriter: WebVpnUrlRewriter.hbu(),
       isWebVpnMode: () =>
           ref.read(sessionControllerProvider).networkMode == NetworkMode.webVpn,
+      onTrySilentRenew: () =>
+          ref.read(sessionControllerProvider.notifier).trySilentRenew(),
+      retryRequest: (options) => dio.fetch<dynamic>(options),
       onSessionExpired: () {
         ref.read(sessionControllerProvider.notifier).markExpired();
       },

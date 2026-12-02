@@ -2,6 +2,7 @@ import 'dart:async';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shiori/core/calculator/gpa_calculator.dart';
 import 'package:shiori/core/session/session_manager.dart';
+import 'package:shiori/core/storage/academic_cache.dart';
 import 'package:shiori/data/gateway/hbu_urp_gateway.dart';
 import 'package:shiori/data/models/grade.dart';
 
@@ -13,6 +14,7 @@ class GradesState {
     this.algorithm = GpaAlgorithm.hbu5,
     this.isLoading = false,
     this.showTrendChart = true,
+    this.lastSyncedAt,
     this.errorMessage,
   });
 
@@ -30,6 +32,9 @@ class GradesState {
 
   /// 是否展开 GPA 趋势折线图
   final bool showTrendChart;
+
+  /// 最近一次成功同步时间
+  final DateTime? lastSyncedAt;
 
   /// 错误提示
   final String? errorMessage;
@@ -97,6 +102,7 @@ class GradesState {
     GpaAlgorithm? algorithm,
     bool? isLoading,
     bool? showTrendChart,
+    DateTime? lastSyncedAt,
     String? errorMessage,
   }) {
     return GradesState(
@@ -106,6 +112,7 @@ class GradesState {
       algorithm: algorithm ?? this.algorithm,
       isLoading: isLoading ?? this.isLoading,
       showTrendChart: showTrendChart ?? this.showTrendChart,
+      lastSyncedAt: lastSyncedAt ?? this.lastSyncedAt,
       errorMessage: errorMessage ?? this.errorMessage,
     );
   }
@@ -119,17 +126,50 @@ class GradesController extends Notifier<GradesState> {
       if (prev?.status != AuthStatus.authenticated &&
           next.status == AuthStatus.authenticated) {
         unawaited(loadGrades(forceRefresh: true));
+      } else if (prev?.status != AuthStatus.unauthenticated &&
+          next.status == AuthStatus.unauthenticated &&
+          ref
+                  .read(academicCacheProvider)
+                  .readGrades(studentId: next.studentId) ==
+              null) {
+        state = state.copyWith(allGrades: const <GradeItem>[]);
       }
     });
+
+    final studentId = ref.read(sessionControllerProvider).studentId;
+    final persisted =
+        ref.read(academicCacheProvider).readGrades(studentId: studentId);
+
     unawaited(Future.microtask(loadGrades));
-    return const GradesState();
+    return GradesState(
+      allGrades: persisted?.items ?? const <GradeItem>[],
+      lastSyncedAt: persisted?.syncedAt,
+    );
   }
 
-  /// 加载历年成绩
+  /// 加载历年成绩（优先渲染本地缓存，仅授权返回有效数据时覆写缓存）
   Future<void> loadGrades({bool forceRefresh = false}) async {
+    final gateway = ref.read(hbuUrpGatewayProvider);
+    final session = ref.read(sessionControllerProvider);
+
     if (forceRefresh) {
       HbuUrpGateway.clearProbedGrades();
+      if (gateway is HbuUrpGateway && !session.isAuthenticated) {
+        await ref
+            .read(sessionControllerProvider.notifier)
+            .ensureFreshSession(forceProbe: true);
+        if (!ref.mounted) return;
+      }
     }
+
+    final currentSession = ref.read(sessionControllerProvider);
+    if (gateway is HbuUrpGateway &&
+        !forceRefresh &&
+        state.allGrades.isNotEmpty &&
+        !currentSession.isAuthenticated) {
+      return;
+    }
+
     final cached = forceRefresh ? null : HbuUrpGateway.cachedProbedGrades;
     if (cached != null && cached.isNotEmpty) {
       state = state.copyWith(
@@ -137,18 +177,36 @@ class GradesController extends Notifier<GradesState> {
         isLoading: false,
       );
     } else {
-      state = state.copyWith(isLoading: true);
+      state = state.copyWith(isLoading: state.allGrades.isEmpty);
     }
 
     try {
-      final gateway = ref.read(hbuUrpGatewayProvider);
       final grades = await gateway.getGrades();
+      if (!ref.mounted) return;
+      final authorized =
+          gateway is! HbuUrpGateway || gateway.lastGradesAuthorized;
 
-      state = state.copyWith(
-        allGrades: grades,
-        isLoading: false,
-      );
+      if (grades.isNotEmpty && authorized) {
+        final now = DateTime.now();
+        await ref.read(academicCacheProvider).saveGrades(
+              grades: grades,
+              studentId: ref.read(sessionControllerProvider).studentId,
+              syncedAt: now,
+            );
+        if (!ref.mounted) return;
+        state = state.copyWith(
+          allGrades: grades,
+          lastSyncedAt: now,
+          isLoading: false,
+        );
+      } else {
+        state = state.copyWith(
+          allGrades: state.allGrades.isEmpty ? grades : state.allGrades,
+          isLoading: false,
+        );
+      }
     } on Exception catch (e) {
+      if (!ref.mounted) return;
       state = state.copyWith(
         isLoading: false,
         errorMessage: '加载成绩失败: $e',

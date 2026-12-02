@@ -150,6 +150,11 @@ class WebViewCookieBridge {
       authoritativeTargets = <({Uri uri, String path, bool dedupeByOrigin})>[
     (uri: Uri.parse('https://v.hbu.cn/'), path: '/', dedupeByOrigin: false),
     (
+      uri: Uri.parse('https://v.hbu.cn/login'),
+      path: '/',
+      dedupeByOrigin: true,
+    ),
+    (
       uri: Uri.parse('https://cas.hbu.edu.cn/'),
       path: '/',
       dedupeByOrigin: false,
@@ -174,6 +179,16 @@ class WebViewCookieBridge {
       path: '/',
       dedupeByOrigin: true,
     ),
+  ];
+
+  /// 反向回写 (`CookieJar -> WebView`) 的标准源站目标。
+  static final List<Uri> syncBackTargets = <Uri>[
+    Uri.parse('https://v.hbu.cn/'),
+    Uri.parse('https://cas.hbu.edu.cn/'),
+    Uri.parse('https://cas.hbu.edu.cn/lyuapServer/'),
+    Uri.parse('https://eportal.hbu.edu.cn/'),
+    Uri.parse('https://zhjw.hbu.cn/'),
+    Uri.parse('http://zhjw.hbu.cn/'),
   ];
 
   /// 无损解析浏览器原始 `Cookie` 串（`k1=v1; k2=v2=with=equals`）。
@@ -312,6 +327,102 @@ class WebViewCookieBridge {
       cookiesByHost: cookiesByHost,
       extractedUsername: extractedUsername,
     );
+  }
+
+  /// 将持久化 [cookieJar] 中的权威域 Cookie 反向回写至 Android WebView，并刷新落盘。
+  ///
+  /// 解决 `Dio` 运行过程中收到的 `Set-Cookie`（如 WebVPN/URP 续期票据）未能反馈给 WebView，
+  /// 以及 CAS `CASTGC` 因服务端前端未设 `Max-Age` 在 WebView 冷重启后被当作会话 Cookie 清理的问题。
+  Future<int> syncFromCookieJar({
+    required CookieJar cookieJar,
+    List<Uri>? targets,
+    bool extendCasTgcTtl = true,
+  }) async {
+    final targetList = targets ?? syncBackTargets;
+    var writtenCount = 0;
+    final seen = <String>{};
+
+    for (final uri in targetList) {
+      final cookies = await cookieJar.loadForRequest(uri);
+      if (cookies.isEmpty) continue;
+
+      for (final c in cookies) {
+        if (c.name.isEmpty) continue;
+        final path = (c.path == null || c.path!.isEmpty) ? '/' : c.path!;
+        final dedupeKey = '${uri.host.toLowerCase()}|$path|${c.name}';
+        if (!seen.add(dedupeKey)) continue;
+
+        final header = _formatSetCookieHeader(
+          c,
+          uri: uri,
+          path: path,
+          extendCasTgcTtl: extendCasTgcTtl,
+        );
+        await _transport.setCookie(uri, header);
+        writtenCount++;
+      }
+    }
+
+    if (writtenCount > 0) {
+      await _transport.flush();
+    }
+    return writtenCount;
+  }
+
+  /// 构造供 `android.webkit.CookieManager.setCookie` 写入的标准 Set-Cookie 规则串。
+  static String _formatSetCookieHeader(
+    io.Cookie cookie, {
+    required Uri uri,
+    required String path,
+    required bool extendCasTgcTtl,
+  }) {
+    final parts = <String>[
+      '${cookie.name}=${cookie.value}',
+      'Path=$path',
+    ];
+    final domain = cookie.domain?.trim();
+    if (domain != null && domain.isNotEmpty) {
+      parts.add('Domain=$domain');
+    }
+    if (cookie.expires != null) {
+      parts.add('Expires=${io.HttpDate.format(cookie.expires!)}');
+    } else if (cookie.maxAge != null && cookie.maxAge! > 0) {
+      parts.add('Max-Age=${cookie.maxAge}');
+    } else if (extendCasTgcTtl &&
+        cookie.name == 'CASTGC' &&
+        uri.host.toLowerCase().contains('cas.hbu.edu.cn')) {
+      // 河北大学 CAS JS 前端写入 CASTGC 时不带 Max-Age，但其服务端 tgcTimeout=259200s（3天）
+      parts.add('Max-Age=259200');
+    }
+    if (uri.scheme.toLowerCase() == 'https' || cookie.secure) {
+      parts.add('Secure');
+    }
+    if (cookie.httpOnly) {
+      parts.add('HttpOnly');
+    }
+    return parts.join('; ');
+  }
+
+  /// 主动使当前 `CASTGC` 失效（仅在用户主动「退出登录」时调用，会话自然过期绝不调用）。
+  Future<void> expireCasTickets() async {
+    final targets = <({Uri uri, String path})>[
+      (uri: Uri.parse('https://cas.hbu.edu.cn/'), path: '/'),
+      (
+        uri: Uri.parse('https://cas.hbu.edu.cn/lyuapServer/'),
+        path: '/lyuapServer',
+      ),
+    ];
+    for (final t in targets) {
+      await _transport.setCookie(
+        t.uri,
+        'CASTGC=; Path=${t.path}; Max-Age=0; Secure',
+      );
+      await _transport.setCookie(
+        t.uri,
+        'session=; Path=${t.path}; Max-Age=0; Secure',
+      );
+    }
+    await _transport.flush();
   }
 
   /// 仅清除会话级 Cookie（尽量保留 CAS 的「3天免登录」/ 设备信任 Cookie）。

@@ -6,6 +6,7 @@ import 'package:shiori/core/calendar/semester_week.dart';
 import 'package:shiori/data/models/course.dart';
 import 'package:shiori/features/timetable/timetable_controller.dart';
 import 'package:shiori/shared/widgets/frosted_app_bar.dart';
+import 'package:shiori/shared/widgets/session_status_banner.dart';
 
 /// 周课表页面。
 class TimetablePage extends ConsumerWidget {
@@ -81,6 +82,10 @@ class TimetablePage extends ConsumerWidget {
       ),
       body: Column(
         children: [
+          SessionStatusBanner(
+            hasCachedData: state.courses.isNotEmpty,
+            lastSyncedAt: state.lastSyncedAt,
+          ),
           _WeekHeader(currentDayOfWeek: DateTime.now().weekday),
           Expanded(
             child: RefreshIndicator(
