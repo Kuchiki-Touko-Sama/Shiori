@@ -283,6 +283,13 @@ class WebViewCookieBridge {
           continue;
         }
         hostSeen.add(c.name);
+        if ((c.name == 'CASTGC' || c.name == 'session') &&
+            host.contains('cas.hbu.edu.cn') &&
+            c.expires == null &&
+            (c.maxAge == null || c.maxAge! <= 0)) {
+          // CAS 前端未设置 Max-Age，落盘时补齐 3 天有效期以确保持久保存
+          c.maxAge = 259200;
+        }
         toSave.add(c);
 
         final lower = c.name.toLowerCase();

@@ -1,16 +1,18 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:intl/intl.dart';
 import 'package:shiori/core/session/session_manager.dart';
 import 'package:shiori/core/storage/secret_store.dart';
 import 'package:shiori/core/updater/update_checker.dart';
+import 'package:shiori/features/settings/widgets/settings_components.dart';
 import 'package:shiori/features/settings/widgets/theme_settings_section.dart';
 import 'package:shiori/shared/widgets/frosted_app_bar.dart';
 
-/// 「我的」页：账号入口、网络模式、外观设置、关于。
+/// 「我的」页：账号入口、账号安全、教务功能、网络模式、外观设置、关于。
 class SettingsPage extends ConsumerWidget {
   const SettingsPage({super.key});
 
@@ -24,18 +26,18 @@ class SettingsPage extends ConsumerWidget {
         title: const Text('我的'),
       ),
       body: ListView(
-        padding: const EdgeInsets.fromLTRB(16, 8, 16, 96),
+        padding: const EdgeInsets.fromLTRB(16, 10, 16, 112),
         children: [
           _AccountCard(session: session),
-          const SizedBox(height: 8),
+          const SizedBox(height: 12),
           const _CredentialStatusCard(),
-          const SizedBox(height: 8),
+          const SizedBox(height: 12),
           const _AcademicToolsCard(),
-          const SizedBox(height: 8),
+          const SizedBox(height: 12),
           _NetworkSettingsCard(session: session),
-          const SizedBox(height: 8),
+          const SizedBox(height: 12),
           const ThemeSettingsSection(),
-          const SizedBox(height: 8),
+          const SizedBox(height: 12),
           const _AboutSection(),
         ],
       ),
@@ -50,29 +52,20 @@ class _AcademicToolsCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
 
-    return Card(
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
-            child: Text(
-              '教务功能',
-              style: Theme.of(context)
-                  .textTheme
-                  .labelLarge
-                  ?.copyWith(color: scheme.primary),
-            ),
+    return SettingsSectionCard(
+      title: '教务功能',
+      children: [
+        SettingsItemTile(
+          icon: Icons.rate_review_outlined,
+          title: '教学质量评价',
+          subtitle: '期末一键好评与问卷提交',
+          trailing: Icon(
+            Icons.chevron_right_rounded,
+            color: scheme.onSurfaceVariant,
           ),
-          ListTile(
-            leading: const Icon(Icons.rate_review_outlined),
-            title: const Text('教学质量评价'),
-            subtitle: const Text('期末一键好评与问卷提交'),
-            trailing: const Icon(Icons.chevron_right_rounded),
-            onTap: () => context.push('/evaluation'),
-          ),
-        ],
-      ),
+          onTap: () => context.push('/evaluation'),
+        ),
+      ],
     );
   }
 }
@@ -86,6 +79,7 @@ class _AccountCard extends ConsumerWidget {
     final action = await showDialog<String>(
       context: context,
       builder: (context) => AlertDialog(
+        scrollable: true,
         title: const Text('退出登录'),
         content: const Text(
           '· 普通退出：清理业务会话 Cookie，保留已记住的学号密码与 CAS 设备信任（减少下次短信验证）；\n'
@@ -119,51 +113,95 @@ class _AccountCard extends ConsumerWidget {
     if (context.mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text(
-            switchAccount ? '已彻底清除所有账号凭据与浏览器缓存' : '已退出业务会话',
-          ),
+          content: Text(switchAccount ? '已彻底清除所有账号凭据与浏览器缓存' : '已退出业务会话'),
         ),
       );
     }
   }
 
+  Widget _buildResponsiveRow(
+    BuildContext context, {
+    required Widget leading,
+    required Widget body,
+    required List<Widget> actions,
+    Color? cardColor,
+  }) {
+    final isLargeText = MediaQuery.textScalerOf(context).scale(1) >= 1.4;
+
+    return SettingsCard(
+      color: cardColor,
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: isLargeText
+            ? Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      leading,
+                      const SizedBox(width: 12),
+                      Expanded(child: body),
+                    ],
+                  ),
+                  if (actions.isNotEmpty) ...[
+                    const SizedBox(height: 12),
+                    Align(
+                      alignment: Alignment.centerRight,
+                      child: Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: actions,
+                      ),
+                    ),
+                  ],
+                ],
+              )
+            : Row(
+                children: [
+                  leading,
+                  const SizedBox(width: 12),
+                  Expanded(child: body),
+                  ...actions,
+                ],
+              ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final scheme = Theme.of(context).colorScheme;
+    final titleStyle = Theme.of(context).textTheme.titleMedium?.copyWith(
+      fontSize: 16.5,
+      fontWeight: FontWeight.w600,
+      color: scheme.onSurface,
+    );
 
     if (session.status == AuthStatus.checking) {
-      return Card(
-        child: Padding(
-          padding: const EdgeInsets.all(16),
-          child: Row(
-            children: [
-              const SizedBox(
-                width: 24,
-                height: 24,
-                child: CircularProgressIndicator(strokeWidth: 2.5),
-              ),
-              const SizedBox(width: 14),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      session.username ?? '正在核验教务会话',
-                      style: Theme.of(context).textTheme.titleMedium,
-                    ),
-                    Text(
-                      '正在实时探测教务系统登录状态...',
-                      style: Theme.of(context)
-                          .textTheme
-                          .bodySmall
-                          ?.copyWith(color: scheme.onSurfaceVariant),
-                    ),
-                  ],
-                ),
-              ),
-            ],
+      return _buildResponsiveRow(
+        context,
+        leading: const SizedBox(
+          width: 24,
+          height: 24,
+          child: CircularProgressIndicator(
+            strokeWidth: 2.5,
+            semanticsLabel: '正在核验教务会话',
           ),
         ),
+        body: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(session.username ?? '正在核验教务会话', style: titleStyle),
+            const SizedBox(height: 2),
+            Text(
+              '正在实时探测教务系统登录状态...',
+              style: SettingsUiTokens.itemBodyStyle(context),
+            ),
+          ],
+        ),
+        actions: const [],
       );
     }
 
@@ -171,210 +209,207 @@ class _AccountCard extends ConsumerWidget {
       final verifiedTimeStr = session.lastVerifiedTime != null
           ? DateFormat('HH:mm').format(session.lastVerifiedTime!)
           : (session.lastLoginTime != null
-              ? DateFormat('MM-dd HH:mm').format(session.lastLoginTime!)
-              : '刚刚');
-      final idPrefix =
-          (session.studentId != null && session.studentId!.isNotEmpty)
-              ? '学号 ${session.studentId} · '
-              : '';
+                ? DateFormat('MM-dd HH:mm').format(session.lastLoginTime!)
+                : '刚刚');
+      final hasStudentId =
+          session.studentId != null && session.studentId!.isNotEmpty;
 
-      return Card(
-        child: Padding(
-          padding: const EdgeInsets.all(16),
-          child: Row(
-            children: [
-              CircleAvatar(
-                backgroundColor: scheme.primaryContainer,
-                foregroundColor: scheme.onPrimaryContainer,
-                child: const Icon(Icons.school),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      session.username ?? '已登录',
-                      style: Theme.of(context).textTheme.titleMedium,
-                    ),
-                    Text(
-                      '$idPrefix前台自动保活中 · 最近核验 $verifiedTimeStr',
-                      style: Theme.of(context)
-                          .textTheme
-                          .bodySmall
-                          ?.copyWith(color: scheme.onSurfaceVariant),
-                    ),
-                  ],
-                ),
-              ),
-              IconButton(
-                tooltip: '立即保活核验',
-                icon: const Icon(Icons.sync_rounded),
-                onPressed: session.isSilentRenewing
-                    ? null
-                    : () {
-                        unawaited(
-                          ref
-                              .read(sessionControllerProvider.notifier)
-                              .ensureFreshSession(forceProbe: true),
-                        );
-                      },
-              ),
-              OutlinedButton(
-                onPressed: () => _confirmLogout(context, ref),
-                child: const Text('退出'),
+      return _buildResponsiveRow(
+        context,
+        leading: CircleAvatar(
+          radius: 22,
+          backgroundColor: scheme.primaryContainer,
+          foregroundColor: scheme.onPrimaryContainer,
+          child: const Icon(Icons.school_rounded),
+        ),
+        body: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(session.username ?? '已登录', style: titleStyle),
+            if (hasStudentId) ...[
+              const SizedBox(height: 2),
+              Text(
+                '学号 ${session.studentId}',
+                style: SettingsUiTokens.itemBodyStyle(context),
               ),
             ],
-          ),
+            const SizedBox(height: 2),
+            Row(
+              children: [
+                Container(
+                  width: 6,
+                  height: 6,
+                  decoration: BoxDecoration(
+                    color: scheme.primary,
+                    shape: BoxShape.circle,
+                  ),
+                ),
+                const SizedBox(width: 6),
+                Flexible(
+                  child: Text(
+                    '前台保活中 · 最近核验 $verifiedTimeStr',
+                    style: SettingsUiTokens.itemBodyStyle(context),
+                  ),
+                ),
+              ],
+            ),
+          ],
         ),
+        actions: [
+          IconButton(
+            tooltip: '立即保活核验',
+            icon: const Icon(Icons.sync_rounded),
+            onPressed: session.isSilentRenewing
+                ? null
+                : () {
+                    unawaited(
+                      ref
+                          .read(sessionControllerProvider.notifier)
+                          .ensureFreshSession(forceProbe: true),
+                    );
+                  },
+          ),
+          OutlinedButton(
+            style: OutlinedButton.styleFrom(
+              padding: const EdgeInsets.symmetric(horizontal: 14),
+            ),
+            onPressed: () => _confirmLogout(context, ref),
+            child: const Text('退出'),
+          ),
+        ],
       );
     }
 
     if (session.isOfflineCached) {
-      return Card(
-        color: scheme.secondaryContainer.withValues(alpha: 0.45),
-        child: Padding(
-          padding: const EdgeInsets.all(16),
-          child: Row(
-            children: [
-              CircleAvatar(
-                backgroundColor: scheme.secondary,
-                foregroundColor: scheme.onSecondary,
-                child: const Icon(Icons.cloud_off_rounded),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      '${session.username ?? '河大学子'}（离线缓存）',
-                      style: Theme.of(context).textTheme.titleMedium,
-                    ),
-                    Text(
-                      '当前网络不可达，点击重试探活或重新登录',
-                      style: Theme.of(context)
-                          .textTheme
-                          .bodySmall
-                          ?.copyWith(color: scheme.onSurfaceVariant),
-                    ),
-                  ],
-                ),
-              ),
-              TextButton(
-                onPressed: () {
-                  unawaited(
-                    ref
-                        .read(sessionControllerProvider.notifier)
-                        .checkInitialSession(),
-                  );
-                },
-                child: const Text('重连'),
-              ),
-            ],
-          ),
+      return _buildResponsiveRow(
+        context,
+        cardColor: scheme.secondaryContainer.withValues(alpha: 0.45),
+        leading: CircleAvatar(
+          radius: 22,
+          backgroundColor: scheme.secondary,
+          foregroundColor: scheme.onSecondary,
+          child: const Icon(Icons.cloud_off_rounded),
         ),
+        body: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('${session.username ?? '河大学子'}（离线缓存）', style: titleStyle),
+            const SizedBox(height: 2),
+            Text(
+              '当前网络不可达，点击重试探活或重新登录',
+              style: SettingsUiTokens.itemBodyStyle(context),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () {
+              unawaited(
+                ref
+                    .read(sessionControllerProvider.notifier)
+                    .checkInitialSession(),
+              );
+            },
+            child: const Text('重连'),
+          ),
+        ],
       );
     }
 
     if (session.status == AuthStatus.expired) {
-      return Card(
-        color: scheme.errorContainer.withValues(alpha: 0.3),
-        child: Padding(
-          padding: const EdgeInsets.all(16),
-          child: Row(
-            children: [
-              CircleAvatar(
-                backgroundColor: scheme.error,
-                foregroundColor: scheme.onError,
-                child: const Icon(Icons.warning_amber_rounded),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      '${session.username ?? '用户'}（会话休眠）',
-                      style: Theme.of(context).textTheme.titleMedium,
-                    ),
-                    Text(
-                      session.isSilentRenewing
-                          ? '正在尝试后台无感续期（本地缓存仍可查看）...'
-                          : '本地缓存仍可查看；可先点重连尝试免密续期',
-                      style: Theme.of(context)
-                          .textTheme
-                          .bodySmall
-                          ?.copyWith(color: scheme.error),
-                    ),
-                  ],
-                ),
-              ),
-              TextButton(
-                onPressed: session.isSilentRenewing
-                    ? null
-                    : () {
-                        unawaited(
-                          ref
-                              .read(sessionControllerProvider.notifier)
-                              .ensureFreshSession(forceProbe: true),
-                        );
-                      },
-                child: session.isSilentRenewing
-                    ? const SizedBox(
-                        width: 16,
-                        height: 16,
-                        child: CircularProgressIndicator(strokeWidth: 2),
-                      )
-                    : const Text('重连'),
-              ),
-              const SizedBox(width: 4),
-              FilledButton(
-                onPressed: () => context.push('/login'),
-                child: const Text('重登'),
-              ),
-            ],
-          ),
+      return _buildResponsiveRow(
+        context,
+        cardColor: scheme.errorContainer.withValues(alpha: 0.3),
+        leading: CircleAvatar(
+          radius: 22,
+          backgroundColor: scheme.error,
+          foregroundColor: scheme.onError,
+          child: const Icon(Icons.warning_amber_rounded),
         ),
-      );
-    }
-
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Row(
+        body: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            CircleAvatar(
-              backgroundColor: scheme.secondaryContainer,
-              foregroundColor: scheme.onSecondaryContainer,
-              child: const Icon(Icons.person_outline),
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    '未登录',
-                    style: Theme.of(context).textTheme.titleMedium,
-                  ),
-                  Text(
-                    '登录后同步课表、成绩与考试安排',
-                    style: Theme.of(context)
-                        .textTheme
-                        .bodySmall
-                        ?.copyWith(color: scheme.onSurfaceVariant),
-                  ),
-                ],
+            Text('${session.username ?? '用户'}（会话休眠）', style: titleStyle),
+            const SizedBox(height: 2),
+            Text(
+              session.isSilentRenewing
+                  ? '正在尝试后台无感续期（本地缓存仍可查看）...'
+                  : ((session.errorMessage != null &&
+                            session.errorMessage!.trim().isNotEmpty)
+                        ? session.errorMessage!
+                        : '本地缓存仍可查看；可先点重连尝试免密续期'),
+              style: SettingsUiTokens.itemBodyStyle(
+                context,
+                color: scheme.error,
               ),
-            ),
-            FilledButton.tonal(
-              onPressed: () => context.push('/login'),
-              child: const Text('去登录'),
             ),
           ],
         ),
+        actions: [
+          TextButton(
+            style: TextButton.styleFrom(
+              padding: const EdgeInsets.symmetric(horizontal: 10),
+            ),
+            onPressed: session.isSilentRenewing
+                ? null
+                : () {
+                    unawaited(
+                      ref
+                          .read(sessionControllerProvider.notifier)
+                          .ensureFreshSession(forceProbe: true),
+                    );
+                  },
+            child: session.isSilentRenewing
+                ? const SizedBox(
+                    width: 16,
+                    height: 16,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      semanticsLabel: '正在重连',
+                    ),
+                  )
+                : const Text('重连'),
+          ),
+          const SizedBox(width: 4),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+            ),
+            onPressed: () => context.push('/login'),
+            child: const Text('重登'),
+          ),
+        ],
+      );
+    }
+
+    return _buildResponsiveRow(
+      context,
+      leading: CircleAvatar(
+        radius: 22,
+        backgroundColor: scheme.secondaryContainer,
+        foregroundColor: scheme.onSecondaryContainer,
+        child: const Icon(Icons.person_outline),
       ),
+      body: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text('未登录', style: titleStyle),
+          const SizedBox(height: 2),
+          Text(
+            '登录后同步课表、成绩与考试安排',
+            style: SettingsUiTokens.itemBodyStyle(context),
+          ),
+        ],
+      ),
+      actions: [
+        FilledButton.tonal(
+          style: FilledButton.styleFrom(
+            padding: const EdgeInsets.symmetric(horizontal: 14),
+          ),
+          onPressed: () => context.push('/login'),
+          child: const Text('去登录'),
+        ),
+      ],
     );
   }
 }
@@ -409,9 +444,8 @@ class _CredentialStatusCardState extends ConsumerState<_CredentialStatusCard> {
     await ref.read(secretStoreProvider).clearPasswordOnly();
     await _load();
     if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('已清除加密保存的 CAS 密码')),
-      );
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('已清除加密保存的 CAS 密码')));
     }
   }
 
@@ -425,23 +459,56 @@ class _CredentialStatusCardState extends ConsumerState<_CredentialStatusCard> {
 
     final creds = _creds;
     final hasSaved = creds?.hasCredentials ?? false;
+    final scheme = Theme.of(context).colorScheme;
 
-    return Card(
-      child: ListTile(
-        leading: const Icon(Icons.verified_user_outlined),
-        title: const Text('本地凭据与设备信任'),
-        subtitle: Text(
-          hasSaved
-              ? '已加密保存学号 ${creds!.username} 与 CAS 密码；公网 CAS 设备信任与前台保活已启用'
-              : '未保存密码；已启用公网 CAS 设备信任与前台保活（重登时建议勾选记住密码）',
+    return SettingsSectionCard(
+      title: '账号与安全',
+      bottomPadding: hasSaved ? 6 : 14,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Padding(
+                padding: const EdgeInsets.only(top: 2),
+                child: Icon(
+                  Icons.verified_user_outlined,
+                  size: SettingsUiTokens.leadingIconSize,
+                  color: scheme.onSurfaceVariant,
+                ),
+              ),
+              const SizedBox(width: SettingsUiTokens.leadingIconGap),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '本地凭据与设备信任',
+                      style: SettingsUiTokens.itemTitleStyle(context),
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      hasSaved
+                          ? '已加密保存学号 ${creds!.username} 与 CAS 密码；公网 CAS 设备信任与前台保活已启用'
+                          : '未保存密码；已启用公网 CAS 设备信任与前台保活（重登时建议勾选记住密码）',
+                      style: SettingsUiTokens.itemBodyStyle(context),
+                    ),
+                    if (hasSaved)
+                      Align(
+                        alignment: Alignment.centerRight,
+                        child: TextButton(
+                          onPressed: _clearSavedPassword,
+                          child: const Text('清除密码'),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ],
+          ),
         ),
-        trailing: hasSaved
-            ? TextButton(
-                onPressed: _clearSavedPassword,
-                child: const Text('清除密码'),
-              )
-            : null,
-      ),
+      ],
     );
   }
 }
@@ -453,65 +520,62 @@ class _NetworkSettingsCard extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final scheme = Theme.of(context).colorScheme;
+    final isLargeText = MediaQuery.textScalerOf(context).scale(1) >= 1.4;
 
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                Icon(
-                  Icons.wifi_tethering,
-                  size: 20,
-                  color: scheme.primary,
+    return SettingsSectionCard(
+      title: '网络访问链路',
+      bottomPadding: 14,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
+          child: Text(
+            '校外请选择 WebVPN 隧道访问；若连接了 HBU 校园 Wi-Fi，可选择直连模式降低延迟。',
+            style: SettingsUiTokens.itemBodyStyle(context),
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16),
+          child: SizedBox(
+            width: double.infinity,
+            child: SegmentedButton<NetworkMode>(
+              showSelectedIcon: false,
+              style: SettingsUiTokens.segmentedButtonStyle(context),
+              segments: [
+                ButtonSegment(
+                  value: NetworkMode.webVpn,
+                  label: SettingsSegmentLabel(
+                    icon: session.networkMode == NetworkMode.webVpn
+                        ? Icons.check_rounded
+                        : Icons.vpn_lock_outlined,
+                    text: '校外 WebVPN',
+                    showIcon: !isLargeText,
+                    iconGap: 6,
+                  ),
                 ),
-                const SizedBox(width: 8),
-                Text(
-                  '网络访问链路',
-                  style: Theme.of(context).textTheme.titleMedium,
+                ButtonSegment(
+                  value: NetworkMode.direct,
+                  label: SettingsSegmentLabel(
+                    icon: session.networkMode == NetworkMode.direct
+                        ? Icons.check_rounded
+                        : Icons.wifi,
+                    text: '校园网直连',
+                    showIcon: !isLargeText,
+                    iconGap: 6,
+                  ),
                 ),
               ],
+              selected: {session.networkMode},
+              onSelectionChanged: (selected) {
+                unawaited(
+                  ref
+                      .read(sessionControllerProvider.notifier)
+                      .setNetworkMode(selected.first),
+                );
+              },
             ),
-            const SizedBox(height: 8),
-            Text(
-              '校外请选择 WebVPN 隧道访问；若连接了 HBU 校园 Wi-Fi，可选择直连模式降低延迟。',
-              style: Theme.of(context)
-                  .textTheme
-                  .bodySmall
-                  ?.copyWith(color: scheme.onSurfaceVariant),
-            ),
-            const SizedBox(height: 12),
-            SizedBox(
-              width: double.infinity,
-              child: SegmentedButton<NetworkMode>(
-                segments: const [
-                  ButtonSegment(
-                    value: NetworkMode.webVpn,
-                    label: Text('校外 WebVPN'),
-                    icon: Icon(Icons.vpn_lock_outlined),
-                  ),
-                  ButtonSegment(
-                    value: NetworkMode.direct,
-                    label: Text('校园网直连'),
-                    icon: Icon(Icons.wifi),
-                  ),
-                ],
-                selected: {session.networkMode},
-                onSelectionChanged: (selected) {
-                  unawaited(
-                    ref
-                        .read(sessionControllerProvider.notifier)
-                        .setNetworkMode(selected.first),
-                  );
-                },
-              ),
-            ),
-          ],
+          ),
         ),
-      ),
+      ],
     );
   }
 }
@@ -519,8 +583,20 @@ class _NetworkSettingsCard extends ConsumerWidget {
 class _AboutSection extends ConsumerWidget {
   const _AboutSection();
 
+  static const _repoUrl = 'https://github.com/Predidit/Shiori';
+
+  Future<void> _copyRepoUrl(BuildContext context) async {
+    await Clipboard.setData(const ClipboardData(text: _repoUrl));
+    if (context.mounted) {
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(const SnackBar(content: Text('已复制 GitHub 仓库地址')));
+    }
+  }
+
   Future<void> _checkUpdate(BuildContext context, WidgetRef ref) async {
     final messenger = ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
       ..showSnackBar(
         const SnackBar(
           content: Text('正在检查 GitHub 最新版本...'),
@@ -535,6 +611,7 @@ class _AboutSection extends ConsumerWidget {
       await showDialog<void>(
         context: context,
         builder: (context) => AlertDialog(
+          scrollable: true,
           title: Text('发现新版本 v${info.latestVersion}'),
           content: Column(
             mainAxisSize: MainAxisSize.min,
@@ -567,9 +644,11 @@ class _AboutSection extends ConsumerWidget {
         ),
       );
     } else {
-      messenger.showSnackBar(
-        SnackBar(content: Text('已是最新版本 (v${info.currentVersion})')),
-      );
+      messenger
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(content: Text('已是最新版本 (v${info.currentVersion})')),
+        );
     }
   }
 
@@ -577,6 +656,7 @@ class _AboutSection extends ConsumerWidget {
     await showDialog<void>(
       context: context,
       builder: (context) => AlertDialog(
+        scrollable: true,
         title: const Text('隐私与免责声明'),
         content: const Text(
           'Shiori 是河北大学教务系统的第三方开源客户端，仅供学习交流使用。\n\n'
@@ -596,33 +676,66 @@ class _AboutSection extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    return Card(
-      child: Column(
-        children: [
-          ListTile(
-            leading: const Icon(Icons.info_outline),
-            title: const Text('版本'),
-            trailing: const Text('v1.0.0+1'),
-            onTap: () => _checkUpdate(context, ref),
+    final scheme = Theme.of(context).colorScheme;
+
+    return SettingsSectionCard(
+      title: '关于',
+      children: [
+        SettingsItemTile(
+          icon: Icons.info_outline,
+          title: '版本',
+          tapHint: '检查更新',
+          trailing: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+            decoration: BoxDecoration(
+              color: scheme.surfaceContainerHighest,
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: Text(
+              'v1.0.0+1',
+              style: Theme.of(context).textTheme.labelMedium?.copyWith(
+                color: scheme.onSurfaceVariant,
+                fontWeight: FontWeight.w500,
+              ),
+            ),
           ),
-          ListTile(
-            leading: const Icon(Icons.system_update_alt_rounded),
-            title: const Text('检查更新'),
-            subtitle: const Text('通过 GitHub Releases 获取最新版'),
-            onTap: () => _checkUpdate(context, ref),
+          onTap: () => _checkUpdate(context, ref),
+        ),
+        const SettingsTileDivider(),
+        SettingsItemTile(
+          icon: Icons.system_update_alt_rounded,
+          title: '检查更新',
+          subtitle: '通过 GitHub Releases 获取最新版',
+          trailing: Icon(
+            Icons.chevron_right_rounded,
+            color: scheme.onSurfaceVariant,
           ),
-          const ListTile(
-            leading: Icon(Icons.code),
-            title: Text('开源地址'),
-            subtitle: Text('GitHub 仓库（Predidit/Shiori）'),
+          onTap: () => _checkUpdate(context, ref),
+        ),
+        const SettingsTileDivider(),
+        SettingsItemTile(
+          icon: Icons.code_rounded,
+          title: '开源地址',
+          subtitle: 'GitHub 仓库（Predidit/Shiori）',
+          tapHint: '复制 GitHub 仓库地址',
+          trailing: Icon(
+            Icons.content_copy_rounded,
+            size: 18,
+            color: scheme.onSurfaceVariant,
           ),
-          ListTile(
-            leading: const Icon(Icons.privacy_tip_outlined),
-            title: const Text('隐私与免责声明'),
-            onTap: () => _showDisclaimer(context),
+          onTap: () => _copyRepoUrl(context),
+        ),
+        const SettingsTileDivider(),
+        SettingsItemTile(
+          icon: Icons.privacy_tip_outlined,
+          title: '隐私与免责声明',
+          trailing: Icon(
+            Icons.chevron_right_rounded,
+            color: scheme.onSurfaceVariant,
           ),
-        ],
-      ),
+          onTap: () => _showDisclaimer(context),
+        ),
+      ],
     );
   }
 }

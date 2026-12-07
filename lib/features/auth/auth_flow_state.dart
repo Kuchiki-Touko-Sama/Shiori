@@ -16,6 +16,9 @@ enum AuthFlowStage {
   /// WebVPN 网关登录页（触发「CAS 登录业务系统」）
   webVpnGate,
 
+  /// WebVPN 网关登录成功后的门户首页（`https://v.hbu.cn/`，需自动跳转进教务系统）
+  webVpnPortalHome,
+
   /// 二次 CAS / 手机短信验证码 MFA
   casMfaSms,
 
@@ -49,12 +52,50 @@ class HbuAuthDomScripts {
   static final Uri webVpnGateUri = Uri.parse('https://v.hbu.cn/login');
   static final Uri eportalEntryUri =
       Uri.parse('https://eportal.hbu.edu.cn/#/index56');
+  static final Uri urpDefaultHomeUri = Uri.parse('https://zhjw.hbu.cn/index');
 
   /// 方案一推荐入口：走公网 `cas.hbu.edu.cn` 直接为 WebVPN 签票。
   static Uri buildPublicCasForWebVpnUri() => Uri.parse(
         'https://cas.hbu.edu.cn/lyuapServer/login'
         '?service=${Uri.encodeComponent(webVpnLoginCallbackUri.toString())}',
       );
+
+  /// 构造经 WebVPN 代理访问 URP 首页的目标地址。
+  static Uri buildWebVpnUrpHomeUri() =>
+      WebVpnUrlRewriter.hbu().toWebVpn(urpDefaultHomeUri);
+
+  /// 提取页面 URI（含 WebVPN 解包后的源 URI）上的 CAS `service` 参数。
+  static String? extractCasServiceParam({
+    required Uri currentUri,
+    Uri? ordinaryUri,
+  }) {
+    final direct = ordinaryUri?.queryParameters['service'];
+    if (direct != null && direct.trim().isNotEmpty) {
+      return direct.trim();
+    }
+    final fallback = currentUri.queryParameters['service'];
+    if (fallback != null && fallback.trim().isNotEmpty) {
+      return fallback.trim();
+    }
+    return null;
+  }
+
+  /// 检测页面正文是否包含 WebVPN 网关 IP 变更/互踢断线提示。
+  static bool hasWebVpnIpOrKickNotice(String text) {
+    return text.contains('您的账号IP发生变化') ||
+        text.contains('IP发生变化') ||
+        text.contains('logoutByIpChange') ||
+        text.contains('您的账号已经在其他地点登录') ||
+        text.contains('logoutByOther');
+  }
+
+  /// 检测页面或响应正文是否包含 CAS 二次风控（TWOVERIFY / 异地登录）特征。
+  static bool hasCasTwoVerifyNotice(String text) {
+    return text.contains('TWOVERIFY') ||
+        text.contains('异地登录') ||
+        text.contains('不常用的登录IP') ||
+        text.contains('不常用登录IP');
+  }
 
   /// 在 WebVPN 模式下，若页面跳转到内网 `zhjw.hbu.cn` / `jwxt.hbu.edu.cn`，改写为 WebVPN 代理 URL。
   static Uri? rewriteUrpForWebVpnIfNeeded(
@@ -262,21 +303,29 @@ class HbuAuthClassifier {
     final effectiveHost = effectiveUri.host.toLowerCase();
     final effectivePath = effectiveUri.path.toLowerCase();
 
-    // 1. WebVPN 非代理网关页（https://v.hbu.cn/login 等）
+    // 1. WebVPN 非代理网关页（https://v.hbu.cn/login vs 已登录门户首页 https://v.hbu.cn/）
     if (host == WebVpnUrlRewriter.hbuWebVpnHost && !isWebVpnProxied) {
-      if (path.contains('/login') ||
-          hasWebVpnCasButton ||
-          bodyText.contains('WEBVPN资源访问系统') ||
-          pageTitle.contains('WEBVPN')) {
+      final isLoginGatePath = path == '/login' ||
+          path.startsWith('/login/') ||
+          path.startsWith('/users/sign_in');
+      final hasLoginControls = hasWebVpnCasButton ||
+          hasPasswordInput ||
+          bodyText.contains('CAS统一认证') ||
+          bodyText.contains('CAS登录业务系统');
+      final hasGateNotice = bodyText.contains('WEBVPN资源访问系统') ||
+          HbuAuthDomScripts.hasWebVpnIpOrKickNotice(bodyText);
+
+      if (isLoginGatePath || hasLoginControls || hasGateNotice) {
         return AuthPageAnalysis(
           stage: AuthFlowStage.webVpnGate,
           isWebVpnProxied: false,
           ordinaryUri: currentUri,
         );
       }
-      // WebVPN 登录成功后的导航首页，同样归为网关选择阶段
+
+      // 已通过 WebVPN 网关验证、停留在门户首页（例如 https://v.hbu.cn/ 或 /portal）
       return AuthPageAnalysis(
-        stage: AuthFlowStage.webVpnGate,
+        stage: AuthFlowStage.webVpnPortalHome,
         isWebVpnProxied: false,
         ordinaryUri: currentUri,
       );
@@ -285,8 +334,11 @@ class HbuAuthClassifier {
     // 2. CAS 统一认证页（直连 cas.hbu.edu.cn 或经 WebVPN 代理的 /lyuapServer/）
     if (effectiveHost.contains('cas.hbu.edu.cn') ||
         effectiveHost.contains('sso.hbu.cn') ||
-        effectivePath.contains('/lyuapserver/')) {
+        effectivePath.contains('/lyuapserver/') ||
+        effectivePath.contains('loginagain')) {
       final isSmsMfa = (hasVisibleSmsInput && !hasPasswordInput) ||
+          effectivePath.contains('loginagain') ||
+          HbuAuthDomScripts.hasCasTwoVerifyNotice(bodyText) ||
           bodyText.contains('短信验证码') ||
           bodyText.contains('手机动态码') ||
           bodyText.contains('二次验证') ||

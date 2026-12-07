@@ -210,6 +210,7 @@ class SessionState {
     this.lastLoginTime,
     this.lastVerifiedTime,
     this.errorMessage,
+    this.lastRenewFailureReason,
     this.isSilentRenewing = false,
   });
 
@@ -225,6 +226,7 @@ class SessionState {
   final DateTime? lastLoginTime;
   final DateTime? lastVerifiedTime;
   final String? errorMessage;
+  final SilentRenewFailureReason? lastRenewFailureReason;
 
   /// 是否正在后台执行无感续期（不阻断页面与离线缓存浏览）
   final bool isSilentRenewing;
@@ -257,6 +259,8 @@ class SessionState {
     bool clearVerifiedTime = false,
     String? errorMessage,
     bool clearErrorMessage = false,
+    SilentRenewFailureReason? lastRenewFailureReason,
+    bool clearRenewFailureReason = false,
     bool? isSilentRenewing,
   }) {
     return SessionState(
@@ -271,6 +275,9 @@ class SessionState {
           : (lastVerifiedTime ?? this.lastVerifiedTime),
       errorMessage:
           clearErrorMessage ? null : (errorMessage ?? this.errorMessage),
+      lastRenewFailureReason: clearRenewFailureReason
+          ? null
+          : (lastRenewFailureReason ?? this.lastRenewFailureReason),
       isSilentRenewing: isSilentRenewing ?? this.isSilentRenewing,
     );
   }
@@ -340,6 +347,7 @@ class SessionController extends Notifier<SessionState> {
       networkMode: networkMode,
       lastLoginTime: lastLogin,
       clearErrorMessage: true,
+      clearRenewFailureReason: true,
     );
 
     final hasAnyCookie = await _hasCandidateCookies();
@@ -391,6 +399,9 @@ class SessionController extends Notifier<SessionState> {
         if (!ref.mounted) return;
         state = state.copyWith(
           status: hadSession ? AuthStatus.expired : AuthStatus.unauthenticated,
+          errorMessage: hadSession ? renewResult.message : null,
+          lastRenewFailureReason:
+              hadSession ? renewResult.failureReason : null,
         );
     }
   }
@@ -424,6 +435,7 @@ class SessionController extends Notifier<SessionState> {
       lastVerifiedTime: DateTime.now(),
       isSilentRenewing: false,
       clearErrorMessage: true,
+      clearRenewFailureReason: true,
     );
   }
 
@@ -438,6 +450,12 @@ class SessionController extends Notifier<SessionState> {
         errorMessage: result.message,
       );
       return false;
+    }
+    if (result.outcome != SilentRenewOutcome.renewed) {
+      state = state.copyWith(
+        errorMessage: result.message,
+        lastRenewFailureReason: result.failureReason,
+      );
     }
     return result.outcome == SilentRenewOutcome.renewed;
   }
@@ -561,7 +579,10 @@ class SessionController extends Notifier<SessionState> {
           );
           return;
         }
-        markExpired(message: '会话休眠，请重连或重新认证（本地缓存仍可读）');
+        markExpired(
+          message: renewResult.message ?? '会话休眠，请重连或重新认证（本地缓存仍可读）',
+          failureReason: renewResult.failureReason,
+        );
     }
   }
 
@@ -600,6 +621,7 @@ class SessionController extends Notifier<SessionState> {
     state = state.copyWith(
       status: AuthStatus.authenticating,
       clearErrorMessage: true,
+      clearRenewFailureReason: true,
     );
   }
 
@@ -648,11 +670,15 @@ class SessionController extends Notifier<SessionState> {
       lastLoginTime: resolvedTime,
       lastVerifiedTime: DateTime.now(),
       clearErrorMessage: true,
+      clearRenewFailureReason: true,
     );
   }
 
   /// 标记会话已过期。
-  void markExpired({String? message}) {
+  void markExpired({
+    String? message,
+    SilentRenewFailureReason? failureReason,
+  }) {
     if (state.status == AuthStatus.authenticated ||
         state.status == AuthStatus.offlineCached) {
       final prefs = ref.read(sharedPreferencesProvider);
@@ -660,7 +686,8 @@ class SessionController extends Notifier<SessionState> {
       unawaited(prefs.remove(_kKeyLegacyIsAuth));
       state = state.copyWith(
         status: AuthStatus.expired,
-        errorMessage: message ?? '教务会话已过期，请重新登录',
+        errorMessage: message ?? state.errorMessage ?? '教务会话已过期，请重新登录',
+        lastRenewFailureReason: failureReason ?? state.lastRenewFailureReason,
       );
     }
   }

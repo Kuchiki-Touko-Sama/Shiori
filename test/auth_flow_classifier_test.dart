@@ -44,6 +44,40 @@ void main() {
       expect(analysis.isWebVpnProxied, isFalse);
     });
 
+    test('WebVPN 登录成功后的门户首页识别为 webVpnPortalHome', () {
+      final analysis = HbuAuthClassifier.classify(
+        currentUri: Uri.parse('https://v.hbu.cn/'),
+        pageTitle: 'WEBVPN资源访问系统',
+        bodyText: '我的收藏 常用校内资源 教务系统 退出登录',
+      );
+
+      expect(analysis.stage, AuthFlowStage.webVpnPortalHome);
+      expect(analysis.isWebVpnProxied, isFalse);
+    });
+
+    test('CAS TWOVERIFY 跳转的 /loginAgain 识别为 casMfaSms', () {
+      final analysis = HbuAuthClassifier.classify(
+        currentUri: Uri.parse('https://cas.hbu.edu.cn/loginAgain'),
+        pageTitle: '统一身份认证平台',
+        bodyText: '异地登录提示 获取验证码',
+      );
+
+      expect(analysis.stage, AuthFlowStage.casMfaSms);
+      expect(analysis.isWebVpnProxied, isFalse);
+    });
+
+    test('extractCasServiceParam 从 WebVPN 代理的 CAS 地址提取原始 service', () {
+      final uri = Uri.parse(
+        'https://v.hbu.cn/https/77726476706e69737468656265737421f3f652d22f327d1e7b0c9ce29b5b/lyuapServer/login?service=http%3A%2F%2Fzhjw.hbu.cn%2Fj_spring_cas_security_check',
+      );
+      final analysis = HbuAuthClassifier.classify(currentUri: uri);
+      final service = HbuAuthDomScripts.extractCasServiceParam(
+        ordinaryUri: analysis.ordinaryUri,
+        currentUri: uri,
+      );
+      expect(service, 'http://zhjw.hbu.cn/j_spring_cas_security_check');
+    });
+
     test('融合门户含「我的课表」和姓名时绝不误判为 URP，且准确提取学号姓名', () {
       final analysis = HbuAuthClassifier.classify(
         currentUri: Uri.parse('https://eportal.hbu.edu.cn/#/index56'),

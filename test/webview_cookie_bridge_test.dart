@@ -104,6 +104,7 @@ void main() {
       );
       final tgt = casLyuap.firstWhere((c) => c.name == 'CASTGC');
       expect(tgt.value, 'TGT-abc-xyz==');
+      expect(tgt.maxAge, 259200);
     });
 
     test('syncFromCookieJar 反向回写 CookieJar 到 WebView 并为无过期 CASTGC 延长 3 天 Max-Age',

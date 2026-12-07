@@ -68,12 +68,18 @@ class SessionStatusBanner extends ConsumerWidget {
     }
 
     if (session.status == AuthStatus.expired && hasCachedData) {
+      final rawReason = session.errorMessage?.trim();
+      final baseMessage = (rawReason != null &&
+              rawReason.isNotEmpty &&
+              rawReason != '教务会话已过期，请重新登录')
+          ? '本地缓存可读 · $rawReason'
+          : '当前展示本地缓存（会话休眠）';
       return _BannerCard(
         margin: margin,
         backgroundColor: scheme.tertiaryContainer.withValues(alpha: 0.65),
         foregroundColor: scheme.onTertiaryContainer,
         leading: const Icon(Icons.schedule_rounded, size: 18),
-        message: _withSyncHint('当前展示本地缓存（会话休眠）', lastSyncedAt),
+        message: _withSyncHint(baseMessage, lastSyncedAt),
         actions: [
           TextButton(
             style: TextButton.styleFrom(
@@ -154,7 +160,7 @@ class _BannerCard extends StatelessWidget {
                         color: foregroundColor,
                         fontWeight: FontWeight.w500,
                       ),
-                  maxLines: 2,
+                  maxLines: 3,
                   overflow: TextOverflow.ellipsis,
                 ),
               ),

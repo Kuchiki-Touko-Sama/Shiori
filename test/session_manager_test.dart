@@ -550,7 +550,256 @@ void main() {
       final res = await refresher.trySilentRenew(networkMode: NetworkMode.webVpn);
       expect(runner.callCount, 1);
       expect(res.outcome, SilentRenewOutcome.renewed);
+      expect(res.viaTier, 'TierB');
       expect(res.displayName, '赵睿哲');
+    });
+
+    test('Tier A 双票直签：ST-1 打通 WebVPN 后提取 URP 302 service 签发 ST-2 免 WebView 恢复',
+        () async {
+      await cookieJar.saveFromResponse(
+        Uri.parse('https://cas.hbu.edu.cn/'),
+        [
+          Cookie('CASTGC', 'TGT-two-ticket-72h')
+            ..domain = 'cas.hbu.edu.cn'
+            ..path = '/',
+        ],
+      );
+
+      final ticketServices = <String>[];
+      var vpnAuthed = false;
+      var urpAuthed = false;
+
+      final dio = Dio()
+        ..httpClientAdapter = _StubCasDioAdapter((options) async {
+          if (options.path.contains('/lyuapServer/v1/tickets/TGT-two-ticket-72h')) {
+            final data = options.data;
+            final svc = data is Map ? (data['service']?.toString() ?? '') : '';
+            ticketServices.add(svc);
+            if (svc.contains('v.hbu.cn')) {
+              return ResponseBody.fromString('ST-111111-VPN', 200);
+            }
+            if (svc.contains('zhjw.hbu.cn')) {
+              return ResponseBody.fromString('ST-222222-URP', 200);
+            }
+          }
+          if (options.path.contains('ticket=ST-111111-VPN')) {
+            vpnAuthed = true;
+            return ResponseBody.fromString('<html>vpn portal</html>', 200);
+          }
+          if (options.path.contains('ticket=ST-222222-URP')) {
+            urpAuthed = true;
+            return ResponseBody.fromString('<html>urp home</html>', 200);
+          }
+          if (options.path.contains('zhjw.hbu.cn/login') &&
+              vpnAuthed &&
+              !urpAuthed) {
+            // 模拟 URP 返回 302 指向 WebVPN 代理下的 CAS SPA 登录入口
+            return ResponseBody.fromString(
+              '',
+              302,
+              headers: const <String, List<String>>{
+                'location': <String>[
+                  'https://v.hbu.cn/https/77726476706e69737468656265737421f3f652d22f327d1e7b0c9ce29b5b/lyuapServer/login?service=http%3A%2F%2Fzhjw.hbu.cn%2Fj_spring_cas_security_check',
+                ],
+              },
+            );
+          }
+          return ResponseBody.fromString('<html>fallback</html>', 200);
+        });
+
+      final runner = _FakeHeadlessRunner(SilentRenewOutcome.renewed);
+      final refresher = HbuSilentSessionRefresher(
+        dio: dio,
+        cookieJar: cookieJar,
+        cookieBridge: WebViewCookieBridge(transport: fakeTransport),
+        verifier: _CallbackVerifier(
+          () => urpAuthed
+              ? const SessionProbeResult(
+                  outcome: SessionProbeOutcome.valid,
+                  displayName: '赵睿哲',
+                )
+              : const SessionProbeResult(outcome: SessionProbeOutcome.expired),
+        ),
+        headlessRunner: runner,
+      );
+
+      final res = await refresher.trySilentRenew(networkMode: NetworkMode.webVpn);
+      expect(res.outcome, SilentRenewOutcome.renewed);
+      expect(res.viaTier, 'TierA');
+      expect(res.displayName, '赵睿哲');
+      expect(runner.callCount, 0);
+      expect(ticketServices, [
+        'https://v.hbu.cn/login?cas_login=true',
+        'http://zhjw.hbu.cn/j_spring_cas_security_check',
+      ]);
+    });
+
+    test('CAS 返回 TWOVERIFY 风控时立即终止且透传 serverDemandedTwoVerify，不空转 Tier B',
+        () async {
+      await cookieJar.saveFromResponse(
+        Uri.parse('https://cas.hbu.edu.cn/'),
+        [
+          Cookie('CASTGC', 'TGT-ip-drift')
+            ..domain = 'cas.hbu.edu.cn'
+            ..path = '/',
+        ],
+      );
+
+      final dio = Dio()
+        ..httpClientAdapter = _StubCasDioAdapter((options) async {
+          if (options.path.contains('/lyuapServer/v1/tickets/TGT-ip-drift')) {
+            return ResponseBody.fromString(
+              '{"meta":{"success":true},"data":{"code":"TWOVERIFY","twoVerifyWay":"1,2"}}',
+              200,
+            );
+          }
+          return ResponseBody.fromString('<html>login</html>', 200);
+        });
+
+      final runner = _FakeHeadlessRunner(SilentRenewOutcome.renewed);
+      final refresher = HbuSilentSessionRefresher(
+        dio: dio,
+        cookieJar: cookieJar,
+        cookieBridge: WebViewCookieBridge(transport: fakeTransport),
+        verifier: _FakeSessionVerifier(
+          const SessionProbeResult(outcome: SessionProbeOutcome.expired),
+        ),
+        headlessRunner: runner,
+      );
+
+      final res = await refresher.trySilentRenew(networkMode: NetworkMode.webVpn);
+      expect(res.outcome, SilentRenewOutcome.requiresInteractiveAuth);
+      expect(res.failureReason, SilentRenewFailureReason.serverDemandedTwoVerify);
+      expect(res.message, contains('TWOVERIFY'));
+      expect(runner.callCount, 0);
+    });
+
+    test('WebVPN 网关返回 IP 变更踢出时精准识别 webVpnIpChanged', () async {
+      await cookieJar.saveFromResponse(
+        Uri.parse('https://cas.hbu.edu.cn/'),
+        [
+          Cookie('CASTGC', 'TGT-vpn-ip')
+            ..domain = 'cas.hbu.edu.cn'
+            ..path = '/',
+        ],
+      );
+
+      final dio = Dio()
+        ..httpClientAdapter = _StubCasDioAdapter((options) async {
+          if (options.path.contains('/lyuapServer/v1/tickets/TGT-vpn-ip')) {
+            return ResponseBody.fromString('ST-555555-VPN', 200);
+          }
+          if (options.path.contains('ticket=ST-555555-VPN')) {
+            return ResponseBody.fromString(
+              '<html>您的账号IP发生变化，请重新登录 logoutByIpChange</html>',
+              200,
+            );
+          }
+          return ResponseBody.fromString('<html>login</html>', 200);
+        });
+
+      final runner = _FakeHeadlessRunner(SilentRenewOutcome.renewed);
+      final refresher = HbuSilentSessionRefresher(
+        dio: dio,
+        cookieJar: cookieJar,
+        cookieBridge: WebViewCookieBridge(transport: fakeTransport),
+        verifier: _FakeSessionVerifier(
+          const SessionProbeResult(outcome: SessionProbeOutcome.expired),
+        ),
+        headlessRunner: runner,
+      );
+
+      final res = await refresher.trySilentRenew(networkMode: NetworkMode.webVpn);
+      expect(res.outcome, SilentRenewOutcome.requiresInteractiveAuth);
+      expect(res.failureReason, SilentRenewFailureReason.webVpnIpChanged);
+      expect(runner.callCount, 0);
+    });
+
+    test('ensureFreshSession 重连失败时把诊断 reason 与 message 写入 SessionState',
+        () async {
+      final vpnUri = Uri.parse('https://v.hbu.cn/');
+      await cookieJar.saveFromResponse(vpnUri, [
+        Cookie('wengine_vpn_ticketv_hbu_cn', 'stale_tok'),
+      ]);
+      await prefs.setBool('session.had_session', true);
+
+      final diagMessage = HbuSilentSessionRefresher.failureMessageFor(
+        SilentRenewFailureReason.serverDemandedTwoVerify,
+      );
+      final fakeRefresher = _FakeSilentSessionRefresher(
+        SilentRenewResult(
+          outcome: SilentRenewOutcome.requiresInteractiveAuth,
+          failureReason: SilentRenewFailureReason.serverDemandedTwoVerify,
+          message: diagMessage,
+        ),
+      );
+
+      final customContainer = ProviderContainer(
+        overrides: [
+          sharedPreferencesProvider.overrideWithValue(prefs),
+          cookieJarProvider.overrideWithValue(cookieJar),
+          secretStoreProvider.overrideWithValue(secretStore),
+          sessionVerifierProvider.overrideWithValue(verifier),
+          silentSessionRefresherProvider.overrideWithValue(fakeRefresher),
+          webViewCookieBridgeProvider.overrideWithValue(
+            WebViewCookieBridge(transport: fakeTransport),
+          ),
+        ],
+      );
+      addTearDown(customContainer.dispose);
+
+      final controller =
+          customContainer.read(sessionControllerProvider.notifier);
+      await controller.markAuthenticated(studentId: '20231806007');
+      verifier.nextResult = const SessionProbeResult(
+        outcome: SessionProbeOutcome.expired,
+      );
+
+      await controller.ensureFreshSession(forceProbe: true);
+
+      final state = customContainer.read(sessionControllerProvider);
+      expect(state.status, AuthStatus.expired);
+      expect(
+        state.lastRenewFailureReason,
+        SilentRenewFailureReason.serverDemandedTwoVerify,
+      );
+      expect(state.errorMessage, diagMessage);
+    });
+
+    test('CAS 服务端拒绝过期 CASTGC（HTTP 404）时透传 castgcExpiredOnServer',
+        () async {
+      await cookieJar.saveFromResponse(
+        Uri.parse('https://cas.hbu.edu.cn/'),
+        [
+          Cookie('CASTGC', 'TGT-expired-old')
+            ..domain = 'cas.hbu.edu.cn'
+            ..path = '/',
+        ],
+      );
+
+      final dio = Dio()
+        ..httpClientAdapter = _StubCasDioAdapter((options) async {
+          if (options.path.contains('/lyuapServer/v1/tickets/TGT-expired-old')) {
+            return ResponseBody.fromString('TGT expired', 404);
+          }
+          return ResponseBody.fromString('<html>login</html>', 200);
+        });
+
+      final runner = _FakeHeadlessRunner(SilentRenewOutcome.requiresInteractiveAuth);
+      final refresher = HbuSilentSessionRefresher(
+        dio: dio,
+        cookieJar: cookieJar,
+        cookieBridge: WebViewCookieBridge(transport: fakeTransport),
+        verifier: _FakeSessionVerifier(
+          const SessionProbeResult(outcome: SessionProbeOutcome.expired),
+        ),
+        headlessRunner: runner,
+      );
+
+      final res = await refresher.trySilentRenew(networkMode: NetworkMode.webVpn);
+      expect(res.outcome, SilentRenewOutcome.requiresInteractiveAuth);
+      expect(res.failureReason, SilentRenewFailureReason.castgcExpiredOnServer);
+      expect(res.message, contains('CASTGC'));
     });
   });
 }

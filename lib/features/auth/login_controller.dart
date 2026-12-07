@@ -200,6 +200,8 @@ class LoginController extends Notifier<LoginState> {
         return '已进入融合门户，正在自动定位「教务系统学生端」...';
       case AuthFlowStage.webVpnGate:
         return '已到达 WebVPN 网关，正在前往 CAS 统一认证...';
+      case AuthFlowStage.webVpnPortalHome:
+        return '已通过 WebVPN 网关认证，正在自动进入 URP 教务系统...';
       case AuthFlowStage.casMfaSms:
         return '需要手机短信验证码安全验证（已尝试自动勾选常用设备/IP 信任）';
       case AuthFlowStage.urpReady:

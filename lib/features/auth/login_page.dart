@@ -50,6 +50,8 @@ class _LoginPageState extends ConsumerState<LoginPage> {
   String? _lastAutoClickedPortalKey;
   String? _lastAutoClickedVpnKey;
   int _webVpnGateClickCount = 0;
+  int _webVpnPortalNavCount = 0;
+  final Set<String> _attemptedProxiedCasServices = <String>{};
   Timer? _spaInspectTimer;
 
   @override
@@ -238,10 +240,15 @@ class _LoginPageState extends ConsumerState<LoginPage> {
     // 3. 按阶段执行自动引导动作
     switch (analysis.stage) {
       case AuthFlowStage.casPrimary:
+        final bridged = analysis.isWebVpnProxied &&
+            await _maybeBridgeProxiedCas(controller, analysis, effectiveUri);
+        if (bridged) return;
         await _ensureCasAutoLoginChecked(controller, effectiveHref);
         await _maybeAutofillCasForm(controller, effectiveHref);
       case AuthFlowStage.webVpnGate:
         await _maybeTriggerWebVpnCas(controller, effectiveHref);
+      case AuthFlowStage.webVpnPortalHome:
+        await _handleWebVpnPortalHome(controller, effectiveUri);
       case AuthFlowStage.eportal:
         await _maybeClickPortalUrp(controller, effectiveHref);
       case AuthFlowStage.casMfaSms:
@@ -259,10 +266,77 @@ class _LoginPageState extends ConsumerState<LoginPage> {
     }
   }
 
+  Future<bool> _maybeBridgeProxiedCas(
+    WebViewController controller,
+    AuthPageAnalysis analysis,
+    Uri effectiveUri,
+  ) async {
+    final serviceParam = HbuAuthDomScripts.extractCasServiceParam(
+      ordinaryUri: analysis.ordinaryUri,
+      currentUri: effectiveUri,
+    );
+    if (serviceParam == null ||
+        serviceParam.isEmpty ||
+        !_attemptedProxiedCasServices.add(serviceParam)) {
+      return false;
+    }
+
+    final cookieJar = ref.read(cookieJarProvider);
+    final cookieBridge = ref.read(webViewCookieBridgeProvider);
+    var tgt = await HbuSilentSessionRefresher.findCasTgcInJar(cookieJar);
+    if (tgt == null || tgt.isEmpty) {
+      await cookieBridge.syncToCookieJar(
+        cookieJar: cookieJar,
+        activePageUri: effectiveUri,
+      );
+      tgt = await HbuSilentSessionRefresher.findCasTgcInJar(cookieJar);
+    }
+    if (tgt == null || tgt.isEmpty) return false;
+
+    final mint = await HbuSilentSessionRefresher.mintServiceTicketDiagnostic(
+      dio: ref.read(dioClientProvider),
+      tgt: tgt,
+      serviceUrl: serviceParam,
+    );
+    if (!mounted || mint.status != CasTicketMintStatus.success) {
+      return false;
+    }
+
+    var callbackUri = HbuSilentSessionRefresher.buildServiceCallbackUri(
+      serviceParam,
+      mint.ticket!,
+    );
+    callbackUri = HbuAuthDomScripts.rewriteUrpForWebVpnIfNeeded(
+          callbackUri,
+          isWebVpnMode: true,
+        ) ??
+        callbackUri;
+    await controller.loadRequest(callbackUri);
+    return true;
+  }
+
+  Future<void> _handleWebVpnPortalHome(
+    WebViewController controller,
+    Uri effectiveUri,
+  ) async {
+    if (_webVpnPortalNavCount >= 2) return;
+    _webVpnPortalNavCount++;
+
+    final cookieJar = ref.read(cookieJarProvider);
+    final cookieBridge = ref.read(webViewCookieBridgeProvider);
+    await cookieBridge.syncToCookieJar(
+      cookieJar: cookieJar,
+      activePageUri: effectiveUri,
+    );
+    await cookieBridge.syncFromCookieJar(cookieJar: cookieJar);
+    if (!mounted) return;
+    await controller.loadRequest(HbuAuthDomScripts.buildWebVpnUrpHomeUri());
+  }
+
   Future<void> _injectPageHooks(WebViewController controller) async {
     try {
       await controller.runJavaScript(
-        '''
+        r'''
         (function() {
           if (window.__shioriHooksInstalled) return;
           window.__shioriHooksInstalled = true;
@@ -314,6 +388,49 @@ class _LoginPageState extends ConsumerState<LoginPage> {
             var btn = e.target && e.target.closest ? e.target.closest('button') : null;
             if (btn) captureCreds();
           }, true);
+
+          // 4. 补全 HBU CAS 短信/二步验证回调后遗漏的 autoLoginIn 与 CASTGC 持久化标记
+          if (window.location.hostname.indexOf('cas.hbu.edu.cn') !== -1 &&
+              window.location.pathname.indexOf('logout') === -1) {
+            var syncCasAutoLogin = function() {
+              try {
+                var match = document.cookie.match(/(?:^|;\s*)CASTGC=([^;]+)/);
+                var tgt = match ? match[1] : '';
+                if (!tgt) {
+                  var rawTgc = localStorage.getItem('TGC');
+                  if (rawTgc) {
+                    var parsedTgc = JSON.parse(rawTgc);
+                    if (parsedTgc && parsedTgc.tgt) tgt = parsedTgc.tgt;
+                  }
+                }
+                if (!tgt) return;
+
+                var needWrite = true;
+                var existing = localStorage.getItem('autoLoginIn');
+                if (existing) {
+                  try {
+                    var parsed = JSON.parse(existing);
+                    if (parsed && parsed.tgt === tgt && parsed.expireTime > Date.now() + 86400000) {
+                      needWrite = false;
+                    }
+                  } catch (_) {}
+                }
+                if (needWrite) {
+                  localStorage.setItem('autoLoginIn', JSON.stringify({
+                    expireTime: Date.now() + 259200000,
+                    tgt: tgt
+                  }));
+                }
+                if (window.__shioriCastgcPersisted !== tgt) {
+                  window.__shioriCastgcPersisted = tgt;
+                  document.cookie = 'CASTGC=' + tgt + '; path=/; max-age=259200; secure';
+                }
+              } catch (_) {}
+            };
+            window.addEventListener('pagehide', syncCasAutoLogin);
+            window.addEventListener('beforeunload', syncCasAutoLogin);
+            window.setInterval(syncCasAutoLogin, 250);
+          }
         })();
         ''',
       );
@@ -491,6 +608,8 @@ class _LoginPageState extends ConsumerState<LoginPage> {
     _lastAutoClickedPortalKey = null;
     _lastAutoClickedVpnKey = null;
     _webVpnGateClickCount = 0;
+    _webVpnPortalNavCount = 0;
+    _attemptedProxiedCasServices.clear();
     ref.read(loginControllerProvider.notifier).setEntryMode(mode);
     if (mode == LoginEntryMode.webVpnCas) {
       await HbuSilentSessionRefresher.ensureWebVpnPreWarmed(
@@ -511,6 +630,8 @@ class _LoginPageState extends ConsumerState<LoginPage> {
     _lastAutoClickedPortalKey = null;
     _lastAutoClickedVpnKey = null;
     _webVpnGateClickCount = 0;
+    _webVpnPortalNavCount = 0;
+    _attemptedProxiedCasServices.clear();
     await ref.read(webViewCookieBridgeProvider).clearAllCookies();
     if (ref.read(loginControllerProvider).entryMode ==
         LoginEntryMode.webVpnCas) {
@@ -784,6 +905,7 @@ class _StageProgressHeader extends StatelessWidget {
         return 0;
       case AuthFlowStage.eportal:
       case AuthFlowStage.webVpnGate:
+      case AuthFlowStage.webVpnPortalHome:
         return 1;
       case AuthFlowStage.casMfaSms:
         return 2;
