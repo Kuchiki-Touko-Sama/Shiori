@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:intl/intl.dart';
 import 'package:shiori/core/platform/app_platform_service.dart';
 import 'package:shiori/core/updater/update_checker.dart';
 import 'package:shiori/features/settings/about_page.dart';
@@ -294,6 +295,9 @@ void main() {
     });
 
     testWidgets('更新弹窗将 Markdown 日志整理为分段排版并过滤冗余对比链接', (tester) async {
+      const publishedAtIso = '2026-12-08T04:00:00Z';
+      final expectedPublishedLabel =
+          '发布于 ${DateFormat('yyyy-MM-dd HH:mm').format(DateTime.parse(publishedAtIso).toLocal())}';
       final fakeUpdater = _FakeUpdateChecker(
         const UpdateInfo(
           hasUpdate: true,
@@ -313,7 +317,7 @@ void main() {
 **变更对比**：[v1.0.3...v1.0.4](https://github.com/Kuchiki-Touko-Sama/Shiori/compare/v1.0.3...v1.0.4)
 ''',
           downloadUrl: 'https://github.com/Kuchiki-Touko-Sama/Shiori/releases/download/v1.0.4/Shiori-v1.0.4-arm64-v8a.apk',
-          publishedAt: '2026-12-08T04:00:00Z',
+          publishedAt: publishedAtIso,
           status: UpdateCheckStatus.updateAvailable,
         ),
       );
@@ -340,7 +344,7 @@ void main() {
       expect(find.text('更新：修正安装包签名一致性'), findsOneWidget);
       expect(find.text('提示：首次迁移请先卸载旧测试版'), findsOneWidget);
       // 冗余顶部版本标题与对比链接不应直接暴露在弹窗正文中
-      expect(find.text('发布于 2026-12-08 12:00'), findsOneWidget);
+      expect(find.text(expectedPublishedLabel), findsOneWidget);
       expect(
         find.descendant(
           of: find.byType(ReleaseNotesView),
