@@ -113,12 +113,14 @@ jobs:
             sed -i 's/^org\.gradle\.daemon=true/org.gradle.daemon=false/' "$PROPERTIES_FILE"
           fi
 
-      - name: Configure optional Android release keystore
+      - name: Configure Android release keystore
+        id: signing
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          SHOULD_PUBLISH: ${{ steps.meta.outputs.should_publish }}
         run: |
           if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ] && [ -n "$ANDROID_KEY_PASSWORD" ]; then
             printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\n\r ' | base64 -d > android/release.jks
@@ -126,9 +128,26 @@ jobs:
               "$ANDROID_KEYSTORE_PASSWORD" \
               "$ANDROID_KEY_PASSWORD" \
               "$ANDROID_KEY_ALIAS" > android/key.properties
-            echo "Release keystore configured."
+            CERT_SHA256=$(keytool -J-Duser.language=en -list \
+              -keystore android/release.jks \
+              -alias "$ANDROID_KEY_ALIAS" \
+              -storepass "$ANDROID_KEYSTORE_PASSWORD" \
+              | sed -n 's/.*Certificate fingerprint (SHA-256):[[:space:]]*//p' \
+              | head -n1 | tr -d '\r')
+            if [ -z "$CERT_SHA256" ]; then
+              echo "::error::Failed to inspect release keystore SHA-256 fingerprint."
+              exit 1
+            fi
+            echo "signed_mode=release" >> "$GITHUB_OUTPUT"
+            echo "cert_sha256=${CERT_SHA256}" >> "$GITHUB_OUTPUT"
+            echo "Release keystore configured (SHA-256: ${CERT_SHA256})."
+          elif [ "$SHOULD_PUBLISH" = "true" ]; then
+            echo "::error::Missing ANDROID_KEYSTORE_* secrets; refusing to publish a debug-signed APK that would break in-app updates."
+            exit 1
           else
-            echo "Release keystore secrets not set; using default debug signing fallback."
+            echo "signed_mode=debug" >> "$GITHUB_OUTPUT"
+            echo "cert_sha256=" >> "$GITHUB_OUTPUT"
+            echo "Release keystore secrets not set; using debug signing fallback for non-publish dry run."
           fi
 
       - name: Build release APK (arm64-v8a)
@@ -146,6 +165,56 @@ jobs:
           cp build/app/outputs/flutter-apk/app-release.apk "release_assets/${APK_NAME}"
           (cd release_assets && sha256sum "${APK_NAME}" > "${APK_NAME}.sha256")
           ls -lh release_assets/
+
+      - name: Verify APK signing certificate
+        env:
+          SIGNED_MODE: ${{ steps.signing.outputs.signed_mode }}
+          EXPECTED_SHA256: ${{ steps.signing.outputs.cert_sha256 }}
+        run: |
+          APK_FILE="release_assets/Shiori-${{ steps.meta.outputs.tag_name }}-arm64-v8a.apk"
+          APKSIGNER=$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" -maxdepth 2 -name apksigner 2>/dev/null | sort -V | tail -n1 || true)
+          if [ -z "$APKSIGNER" ] && command -v apksigner >/dev/null 2>&1; then
+            APKSIGNER="$(command -v apksigner)"
+          fi
+          if [ -n "$APKSIGNER" ]; then
+            VERIFY_OUT=$("$APKSIGNER" verify --print-certs "$APK_FILE")
+            echo "$VERIFY_OUT"
+            if [ "$SIGNED_MODE" = "release" ]; then
+              ACTUAL_HEX=$(printf '%s\n' "$VERIFY_OUT" | sed -n 's/.*SHA-256 digest:[[:space:]]*//p' | head -n1 | tr -d ':' | tr '[:upper:]' '[:lower:]')
+              EXPECTED_HEX=$(printf '%s' "$EXPECTED_SHA256" | tr -d ':' | tr '[:upper:]' '[:lower:]')
+              if [ -z "$ACTUAL_HEX" ] || [ "$ACTUAL_HEX" != "$EXPECTED_HEX" ]; then
+                echo "::error::APK signing certificate mismatch! expected=${EXPECTED_HEX}, actual=${ACTUAL_HEX}"
+                exit 1
+              fi
+              if printf '%s\n' "$VERIFY_OUT" | grep -qi "CN=Android Debug"; then
+                echo "::error::APK was signed with Android Debug certificate instead of release keystore!"
+                exit 1
+              fi
+            fi
+          else
+            echo "apksigner not found on runner; skipping APK signature inspection."
+          fi
+
+      - name: Extract release notes from CHANGELOG.md
+        run: |
+          python3 .github/scripts/changelog.py extract \
+            --changelog CHANGELOG.md \
+            --tag "${{ steps.meta.outputs.tag_name }}" \
+            --target-ref "${{ github.sha }}" \
+            --assets-dir release_assets \
+            --repo "${{ github.repository }}" \
+            --cert-sha256 "${{ steps.signing.outputs.cert_sha256 }}" \
+            --output release_assets/RELEASE_NOTES.md
+          {
+            echo "## Release Summary (${{ steps.meta.outputs.tag_name }})"
+            echo ""
+            echo "- Signing mode: \`${{ steps.signing.outputs.signed_mode }}\`"
+            if [ -n "${{ steps.signing.outputs.cert_sha256 }}" ]; then
+              echo "- Certificate SHA-256: \`${{ steps.signing.outputs.cert_sha256 }}\`"
+            fi
+            echo ""
+            cat release_assets/RELEASE_NOTES.md
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Clean up temporary keystore files
         if: always()
@@ -169,7 +238,8 @@ jobs:
           tag_name: ${{ steps.meta.outputs.tag_name }}
           name: Shiori ${{ steps.meta.outputs.tag_name }}
           prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
-          generate_release_notes: true
+          body_path: release_assets/RELEASE_NOTES.md
+          generate_release_notes: false
           fail_on_unmatched_files: true
           files: |
             release_assets/*.apk

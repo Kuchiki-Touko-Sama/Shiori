@@ -40,6 +40,9 @@ jobs:
       - name: Run unit & widget tests
         run: flutter test --no-pub --reporter expanded
 
+      - name: Test changelog script
+        run: python3 -m unittest discover -s .github/scripts -p "test_*.py" -v
+
   build_android_apk:
     name: Build Android APK
     runs-on: ubuntu-latest

@@ -111,8 +111,9 @@ flutter build apk --release
 ### GitHub Actions 自动构建与发布
 项目已配置两套 GitHub Actions 工作流：
 - **持续集成（[.github/workflows/ci.yml](.github/workflows/ci.yml)）**：在推送或 PR 至 `main` 分支时自动执行 `dart analyze --fatal-warnings`、`flutter test --no-pub` 与 `flutter build apk --release`，并上传 CI 构建产物（`app-release.apk`）。
-- **版本发布（[.github/workflows/release.yml](.github/workflows/release.yml)）**：在推送 `v*` 标签（如 `git tag v1.0.1 && git push origin v1.0.1`）或手动触发时自动完成静态分析、测试、Dart 符号混淆与 Release APK 构建，生成 `.sha256` 校验文件并自动发布至 [GitHub Releases](https://github.com/Kuchiki-Touko-Sama/Shiori/releases)（应用内「关于 → 检查更新」直接对接该 Releases）。
-  - 可选签名密钥：若在仓库 Settings → Secrets 中配置 `ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD`，发布流会自动启用正式 Keystore 签名；未配置时自动回退默认签名以保证开箱可用。
+- **版本发布（[.github/workflows/release.yml](.github/workflows/release.yml)）**：在推送 `v*` 标签（如 `git tag v1.0.4 && git push origin v1.0.4`）或手动触发时自动完成静态分析、测试、Dart 符号混淆与 Release APK 构建，生成 `.sha256` 校验文件并自动发布至 [GitHub Releases](https://github.com/Kuchiki-Touko-Sama/Shiori/releases)（应用内「关于 → 检查更新」直接对接该 Releases）。
+  - **发版说明来源**：工作流自动读取 [CHANGELOG.md](CHANGELOG.md) 中对应版本章节（若尚未补充则依次回退 `[Unreleased]` 或 `git log` 摘要），并附带安装包体积与校验摘要。发版前可手工维护 `CHANGELOG.md`，或运行 `python .github/scripts/changelog.py prepare --tag vX.Y.Z --write` 一键起草。
+  - **持久化发布签名**：在仓库 Settings → Secrets 中配置 `ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD`；正式发布 Release 时强制使用持久化 Keystore 签名并校验签名证书指纹，保证应用内更新可无痛覆盖安装（仅首次从旧版随机测试签名迁移时需卸载重装一次）。
 
 ---
 

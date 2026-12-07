@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:shiori/core/platform/app_platform_service.dart';
 import 'package:shiori/core/updater/update_checker.dart';
 import 'package:shiori/features/settings/about_page.dart';
+import 'package:shiori/features/settings/widgets/release_notes_view.dart';
 import 'package:shiori/shared/theme/app_theme.dart';
 
 class _FakeUpdateChecker extends UpdateChecker {
@@ -290,6 +291,96 @@ void main() {
       } finally {
         handle.dispose();
       }
+    });
+
+    testWidgets('更新弹窗将 Markdown 日志整理为分段排版并过滤冗余对比链接', (tester) async {
+      final fakeUpdater = _FakeUpdateChecker(
+        const UpdateInfo(
+          hasUpdate: true,
+          currentVersion: '1.0.3',
+          latestVersion: '1.0.4',
+          releaseNotes: '''
+## [v1.0.4] - 2026-12-08
+
+### 新增功能
+- **课表**：支持 [快速导入](https://example.com/guide) 与 `ics` 导出
+
+### 问题修复
+- **更新**：修正安装包签名一致性
+
+> 提示：首次迁移请先卸载旧测试版
+
+**变更对比**：[v1.0.3...v1.0.4](https://github.com/Kuchiki-Touko-Sama/Shiori/compare/v1.0.3...v1.0.4)
+''',
+          downloadUrl: 'https://github.com/Kuchiki-Touko-Sama/Shiori/releases/download/v1.0.4/Shiori-v1.0.4-arm64-v8a.apk',
+          publishedAt: '2026-12-08T04:00:00Z',
+          status: UpdateCheckStatus.updateAvailable,
+        ),
+      );
+
+      await pumpAboutPage(
+        tester,
+        surfaceSize: const Size(320, 640),
+        brightness: Brightness.dark,
+        oledDark: true,
+        textScale: 2,
+        updateChecker: fakeUpdater,
+      );
+
+      await tester.scrollUntilVisible(find.text('检查更新'), 200);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('检查更新'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('发现新版本 v1.0.4'), findsOneWidget);
+      expect(find.text('v1.0.3 → v1.0.4'), findsOneWidget);
+      expect(find.text('新增功能'), findsOneWidget);
+      expect(find.text('问题修复'), findsOneWidget);
+      expect(find.text('课表：支持 快速导入 与 ics 导出'), findsOneWidget);
+      expect(find.text('更新：修正安装包签名一致性'), findsOneWidget);
+      expect(find.text('提示：首次迁移请先卸载旧测试版'), findsOneWidget);
+      // 冗余顶部版本标题与对比链接不应直接暴露在弹窗正文中
+      expect(find.text('发布于 2026-12-08 12:00'), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byType(ReleaseNotesView),
+          matching: find.textContaining('2026-12-08'),
+        ),
+        findsNothing,
+      );
+      expect(find.textContaining('compare/v1.0.3...v1.0.4'), findsNothing);
+      expect(find.textContaining('https://example.com/guide'), findsNothing);
+      expect(tester.takeException(), isNull);
+    });
+  });
+
+  group('parseReleaseNotesBlocks 解析测试', () {
+    test('能区分标题、无序/有序列表、引用块与普通段落', () {
+      final blocks = parseReleaseNotesBlocks('''
+<!-- hidden comment -->
+## [v1.0.4] - 2026-12-08
+
+### 新增功能
+- 第一项变更
+  * 二级缩进变更
+1. 步骤说明
+
+> 重要提醒
+
+常规总结段落
+**Full Changelog**: https://github.com/Kuchiki-Touko-Sama/Shiori/compare/v1.0.3...v1.0.4
+''', latestVersion: '1.0.4');
+
+      expect(blocks, hasLength(6));
+      expect(blocks[0], isA<ReleaseNoteHeadingBlock>());
+      expect((blocks[0] as ReleaseNoteHeadingBlock).text, '新增功能');
+      expect(blocks[1], isA<ReleaseNoteListItemBlock>());
+      expect((blocks[1] as ReleaseNoteListItemBlock).indentLevel, 0);
+      expect(blocks[2], isA<ReleaseNoteListItemBlock>());
+      expect((blocks[2] as ReleaseNoteListItemBlock).indentLevel, 1);
+      expect((blocks[3] as ReleaseNoteListItemBlock).marker, '1.');
+      expect(blocks[4], isA<ReleaseNoteQuoteBlock>());
+      expect(blocks[5], isA<ReleaseNoteParagraphBlock>());
     });
   });
 }

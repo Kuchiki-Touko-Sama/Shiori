@@ -6,6 +6,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
 import 'package:shiori/core/platform/app_platform_service.dart';
 import 'package:shiori/core/updater/update_checker.dart';
+import 'package:shiori/features/settings/widgets/release_notes_view.dart';
+import 'package:shiori/features/settings/widgets/settings_components.dart';
 
 /// 「关于」模块共享交互动作（复制、外链跳转、检查更新、免责声明与开源许可）。
 abstract final class AboutActions {
@@ -64,55 +66,83 @@ abstract final class AboutActions {
 
       await showDialog<void>(
         context: context,
-        builder: (dialogContext) => AlertDialog(
-          scrollable: true,
-          title: Text('发现新版本 v${info.latestVersion}'),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text('当前版本: v${info.currentVersion}'),
-              if (publishedLabel != null) ...[
-                const SizedBox(height: 4),
-                Text('发布时间: $publishedLabel'),
-              ],
-              const SizedBox(height: 8),
-              const Text('更新日志:'),
-              const SizedBox(height: 4),
-              Container(
-                width: double.infinity,
-                padding: const EdgeInsets.all(10),
-                decoration: BoxDecoration(
-                  color: Theme.of(dialogContext)
-                      .colorScheme
-                      .surfaceContainerHighest,
-                  borderRadius: BorderRadius.circular(8),
+        builder: (dialogContext) {
+          final theme = Theme.of(dialogContext);
+          final scheme = theme.colorScheme;
+          final isDark = theme.brightness == Brightness.dark;
+
+          return AlertDialog(
+            scrollable: true,
+            title: Text('发现新版本 v${info.latestVersion}'),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  children: [
+                    _UpdateMetaChip(
+                      label: 'v${info.currentVersion} → v${info.latestVersion}',
+                      backgroundColor: scheme.secondaryContainer,
+                      foregroundColor: scheme.onSecondaryContainer,
+                    ),
+                    if (publishedLabel != null)
+                      _UpdateMetaChip(
+                        label: '发布于 $publishedLabel',
+                        backgroundColor: scheme.surfaceContainerHighest,
+                        foregroundColor: scheme.onSurfaceVariant,
+                      ),
+                  ],
                 ),
-                child: Text(info.releaseNotes),
+                const SizedBox(height: 12),
+                Text(
+                  '更新内容',
+                  style: SettingsUiTokens.sectionHeaderStyle(dialogContext),
+                ),
+                const SizedBox(height: 6),
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: scheme.surfaceContainerLow,
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(
+                      color: scheme.outlineVariant.withValues(
+                        alpha: isDark ? 0.35 : 0.45,
+                      ),
+                      width: 0.8,
+                    ),
+                  ),
+                  child: ReleaseNotesView(
+                    notes: info.releaseNotes,
+                    latestVersion: info.latestVersion,
+                  ),
+                ),
+              ],
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(dialogContext).pop(),
+                child: const Text('稍后'),
+              ),
+              FilledButton(
+                onPressed: () {
+                  Navigator.of(dialogContext).pop();
+                  unawaited(
+                    openOrCopyUrl(
+                      context,
+                      ref,
+                      url: targetUrl,
+                      copyMessage: '已复制新版本下载链接',
+                    ),
+                  );
+                },
+                child: const Text('前往更新'),
               ),
             ],
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(dialogContext).pop(),
-              child: const Text('稍后'),
-            ),
-            FilledButton(
-              onPressed: () {
-                Navigator.of(dialogContext).pop();
-                unawaited(
-                  openOrCopyUrl(
-                    context,
-                    ref,
-                    url: targetUrl,
-                    copyMessage: '已复制新版本下载链接',
-                  ),
-                );
-              },
-              child: const Text('前往更新'),
-            ),
-          ],
-        ),
+          );
+        },
       );
       return;
     }
@@ -209,5 +239,35 @@ abstract final class AboutActions {
     final parsed = DateTime.tryParse(rawIso.trim())?.toLocal();
     if (parsed == null) return null;
     return DateFormat('yyyy-MM-dd HH:mm').format(parsed);
+  }
+}
+
+class _UpdateMetaChip extends StatelessWidget {
+  const _UpdateMetaChip({
+    required this.label,
+    required this.backgroundColor,
+    required this.foregroundColor,
+  });
+
+  final String label;
+  final Color backgroundColor;
+  final Color foregroundColor;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+      decoration: BoxDecoration(
+        color: backgroundColor,
+        borderRadius: BorderRadius.circular(999),
+      ),
+      child: Text(
+        label,
+        style: Theme.of(context).textTheme.labelMedium?.copyWith(
+          color: foregroundColor,
+          fontWeight: FontWeight.w500,
+        ),
+      ),
+    );
   }
 }
