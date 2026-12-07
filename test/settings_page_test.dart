@@ -7,7 +7,9 @@ import 'package:shiori/core/session/session_manager.dart';
 import 'package:shiori/core/storage/secret_store.dart';
 import 'package:shiori/core/storage/shared_preferences_provider.dart';
 import 'package:shiori/features/settings/settings_page.dart';
+import 'package:shiori/features/settings/widgets/settings_components.dart';
 import 'package:shiori/shared/theme/app_theme.dart';
+import 'package:shiori/shared/theme/theme_controller.dart';
 
 class _FakeSessionVerifier implements SessionVerifier {
   const _FakeSessionVerifier(this.result);
@@ -18,6 +20,15 @@ class _FakeSessionVerifier implements SessionVerifier {
   Future<SessionProbeResult> verifyAndRefresh({
     required NetworkMode networkMode,
   }) async => result;
+}
+
+class _FixedSessionController extends SessionController {
+  _FixedSessionController(this.initialState);
+
+  final SessionState initialState;
+
+  @override
+  SessionState build() => initialState;
 }
 
 void main() {
@@ -33,6 +44,7 @@ void main() {
       displayName: '赵睿哲',
       studentId: '20231806007',
     ),
+    SessionState? overrideSessionState,
     Map<String, Object>? initialPrefs,
   }) async {
     tester.view.physicalSize = surfaceSize;
@@ -59,12 +71,17 @@ void main() {
 
     await tester.pumpWidget(
       ProviderScope(
+        key: UniqueKey(),
         overrides: [
           sharedPreferencesProvider.overrideWithValue(prefs),
           secretStoreProvider.overrideWithValue(secretStore),
           sessionVerifierProvider.overrideWithValue(
             _FakeSessionVerifier(probeResult),
           ),
+          if (overrideSessionState != null)
+            sessionControllerProvider.overrideWith(
+              () => _FixedSessionController(overrideSessionState),
+            ),
         ],
         child: MaterialApp(
           theme: buildAppTheme(brightness: Brightness.light),
@@ -90,7 +107,7 @@ void main() {
     await tester.pumpAndSettle();
   }
 
-  testWidgets('所有设置板块均有统一绿色子标题且标题与正文字号层次分明', (tester) async {
+  testWidgets('板块绿色标题位于卡片上方外侧且标题与正文字号层次分明', (tester) async {
     await pumpSettingsPage(tester);
 
     const sectionTitles = <String>['账号与安全', '教务功能', '网络访问链路', '外观', '关于'];
@@ -102,10 +119,25 @@ void main() {
     for (final title in sectionTitles) {
       await tester.scrollUntilVisible(find.text(title), 250);
       await tester.pumpAndSettle();
-      final textWidget = tester.widget<Text>(find.text(title));
+
+      final titleFinder = find.text(title);
+      final textWidget = tester.widget<Text>(titleFinder);
       expect(textWidget.style?.color, primaryColor);
       expect(textWidget.style?.fontWeight, FontWeight.w600);
       expect(textWidget.style?.fontSize, 14);
+
+      // 验证标题位于其所在 SettingsSectionCard 内部 SettingsCard 的上方（卡片外）
+      final sectionFinder = find.ancestor(
+        of: titleFinder,
+        matching: find.byType(SettingsSectionCard),
+      );
+      final cardFinder = find.descendant(
+        of: sectionFinder,
+        matching: find.byType(SettingsCard),
+      );
+      final titleRect = tester.getRect(titleFinder);
+      final cardRect = tester.getRect(cardFinder);
+      expect(titleRect.bottom, lessThanOrEqualTo(cardRect.top));
     }
 
     // 滚动回顶部并检查标题与正文样式差异（例如「本地凭据与设备信任」）
@@ -129,14 +161,29 @@ void main() {
     expect(evalBody.style?.fontSize, credBody.style?.fontSize);
   });
 
-  testWidgets('窄屏下「跟随系统」单行显示且「主题色」横向排版不竖排', (tester) async {
+  testWidgets('网络与外观使用 M3E Connected Button Group，窄屏单行且主题色横向排版', (
+    tester,
+  ) async {
     await pumpSettingsPage(tester);
 
-    // 「跟随系统」在 SegmentedButton 中必须单行展示（高度不超过 26dp）
+    expect(find.byType(SegmentedButton<NetworkMode>), findsNothing);
+    expect(find.byType(M3EConnectedButtonGroup<NetworkMode>), findsOneWidget);
+
+    // 验证网络链路连接式按钮组切换
+    await tester.scrollUntilVisible(find.text('校园网直连'), 250);
+    await tester.pumpAndSettle();
+    expect(tester.getSize(find.text('校园网直连')).height, lessThan(26));
+    await tester.tap(find.text('校园网直连'));
+    await tester.pumpAndSettle();
+
+    // 验证「跟随系统」单行显示、使用 M3E Button Group 并可切换主题模式
     await tester.scrollUntilVisible(find.text('跟随系统'), 250);
     await tester.pumpAndSettle();
-    final systemModeSize = tester.getSize(find.text('跟随系统'));
-    expect(systemModeSize.height, lessThan(26));
+    expect(find.byType(SegmentedButton<AppThemeMode>), findsNothing);
+    expect(find.byType(M3EConnectedButtonGroup<AppThemeMode>), findsOneWidget);
+    expect(tester.getSize(find.text('跟随系统')).height, lessThan(26));
+    await tester.tap(find.text('深色'));
+    await tester.pumpAndSettle();
 
     // 「主题色」和「默认为绿色」必须横向展示，不应被挤成多行竖排
     await tester.scrollUntilVisible(find.text('主题色'), 250);
@@ -157,6 +204,41 @@ void main() {
     expect(find.text('检查更新'), findsOneWidget);
     expect(find.text('开源地址'), findsOneWidget);
     expect(find.text('隐私与免责声明'), findsOneWidget);
+  });
+
+  testWidgets('会话休眠状态下姓名不换行、详情字号统一、重连与重登按钮样式协调', (tester) async {
+    const riskMessage = '检测到当前网络变化触发学校安全风控（TWOVERIFY），请重登完成短信或微信二次验证';
+
+    await pumpSettingsPage(
+      tester,
+      overrideSessionState: const SessionState(
+        status: AuthStatus.expired,
+        studentId: '20231806007',
+        displayName: '赵睿哲',
+        errorMessage: riskMessage,
+      ),
+    );
+
+    // 姓名单独一行展示，「会话休眠」作为独立标签徽章展示
+    final nameFinder = find.text('赵睿哲');
+    expect(nameFinder, findsOneWidget);
+    expect(find.text('会话休眠'), findsOneWidget);
+    expect(tester.getSize(nameFinder).height, lessThan(28));
+
+    // 问题详细信息字号与全页正文统一（12.5sp）
+    final detailWidget = tester.widget<Text>(find.text(riskMessage));
+    expect(detailWidget.style?.fontSize, 12.5);
+    expect(detailWidget.style?.fontWeight, FontWeight.w400);
+
+    // 重连使用 OutlinedButton（与退出统一），重登使用 FilledButton.tonal
+    expect(
+      find.ancestor(of: find.text('重连'), matching: find.byType(OutlinedButton)),
+      findsOneWidget,
+    );
+    expect(
+      find.ancestor(of: find.text('重登'), matching: find.byType(FilledButton)),
+      findsOneWidget,
+    );
   });
 
   testWidgets('清除密码、复制开源地址与自定义主题色弹窗校验正常', (tester) async {
@@ -225,7 +307,7 @@ void main() {
       ),
     );
 
-    expect(find.textContaining('会话休眠'), findsOneWidget);
+    expect(find.text('会话休眠'), findsOneWidget);
     expect(find.text('重连'), findsOneWidget);
     expect(find.text('重登'), findsOneWidget);
 
@@ -234,11 +316,26 @@ void main() {
     expect(find.text('关于'), findsOneWidget);
   });
 
-  testWidgets('「我的」页在浅色与深色模式下均符合 Flutter 无障碍准则', (tester) async {
+  testWidgets('「我的」页在浅色、深色与会话休眠状态下均符合 Flutter 无障碍准则', (tester) async {
     final handle = tester.ensureSemantics();
     try {
-      for (final mode in [(Brightness.light, false), (Brightness.dark, true)]) {
-        await pumpSettingsPage(tester, brightness: mode.$1, oledDark: mode.$2);
+      for (final scenario in [
+        (Brightness.light, false, SessionProbeOutcome.valid),
+        (Brightness.dark, true, SessionProbeOutcome.expired),
+      ]) {
+        await pumpSettingsPage(
+          tester,
+          brightness: scenario.$1,
+          oledDark: scenario.$2,
+          overrideSessionState: scenario.$3 == SessionProbeOutcome.expired
+              ? const SessionState(
+                  status: AuthStatus.expired,
+                  studentId: '20231806007',
+                  displayName: '赵睿哲',
+                  errorMessage: '检测到当前网络变化触发学校安全风控（TWOVERIFY），请重登完成短信或微信二次验证',
+                )
+              : null,
+        );
 
         await expectLater(tester, meetsGuideline(androidTapTargetGuideline));
         await expectLater(tester, meetsGuideline(iOSTapTargetGuideline));

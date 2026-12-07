@@ -80,53 +80,35 @@ class ThemeSettingsSection extends ConsumerWidget {
 
     return SettingsSectionCard(
       title: '外观',
+      icon: Icons.palette_outlined,
+      topPadding: 14,
       bottomPadding: 12,
       children: [
         Padding(
-          padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
-          child: SizedBox(
-            width: double.infinity,
-            child: SegmentedButton<AppThemeMode>(
-              showSelectedIcon: false,
-              style: SettingsUiTokens.segmentedButtonStyle(context),
-              segments: [
-                ButtonSegment(
-                  value: AppThemeMode.system,
-                  label: SettingsSegmentLabel(
-                    icon: settings.mode == AppThemeMode.system
-                        ? Icons.check_rounded
-                        : Icons.brightness_auto,
-                    text: '跟随系统',
-                    showIcon: !isLargeText,
-                  ),
-                ),
-                ButtonSegment(
-                  value: AppThemeMode.light,
-                  label: SettingsSegmentLabel(
-                    icon: settings.mode == AppThemeMode.light
-                        ? Icons.check_rounded
-                        : Icons.light_mode_outlined,
-                    text: '浅色',
-                    showIcon: !isLargeText,
-                  ),
-                ),
-                ButtonSegment(
-                  value: AppThemeMode.dark,
-                  label: SettingsSegmentLabel(
-                    icon: settings.mode == AppThemeMode.dark
-                        ? Icons.check_rounded
-                        : Icons.dark_mode_outlined,
-                    text: '深色',
-                    showIcon: !isLargeText,
-                  ),
-                ),
-              ],
-              selected: {settings.mode},
-              onSelectionChanged: (selection) =>
-                  notifier.setMode(selection.first),
-            ),
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 14),
+          child: M3EConnectedButtonGroup<AppThemeMode>(
+            selectedValue: settings.mode,
+            onSelected: notifier.setMode,
+            options: const [
+              M3EButtonGroupOption(
+                value: AppThemeMode.system,
+                label: '跟随系统',
+                icon: Icons.brightness_auto,
+              ),
+              M3EButtonGroupOption(
+                value: AppThemeMode.light,
+                label: '浅色',
+                icon: Icons.light_mode_outlined,
+              ),
+              M3EButtonGroupOption(
+                value: AppThemeMode.dark,
+                label: '深色',
+                icon: Icons.dark_mode_outlined,
+              ),
+            ],
           ),
         ),
+        const SettingsTileDivider(),
         SettingsSwitchTile(
           icon: Icons.color_lens_outlined,
           title: 'Material You 动态取色',
