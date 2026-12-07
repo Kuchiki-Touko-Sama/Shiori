@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:shiori/core/platform/app_platform_service.dart';
 import 'package:shiori/core/session/session_manager.dart';
 import 'package:shiori/core/storage/secret_store.dart';
 import 'package:shiori/core/storage/shared_preferences_provider.dart';
@@ -199,10 +200,13 @@ void main() {
     await tester.scrollUntilVisible(find.text('隐私与免责声明'), 250);
     await tester.pumpAndSettle();
     expect(find.text('关于'), findsOneWidget);
+    expect(find.text('关于 Shiori 栞'), findsOneWidget);
     expect(find.text('版本'), findsOneWidget);
     expect(find.text('v1.0.0+1'), findsOneWidget);
     expect(find.text('检查更新'), findsOneWidget);
     expect(find.text('开源地址'), findsOneWidget);
+    expect(find.text('问题反馈'), findsOneWidget);
+    expect(find.text('第三方开源许可'), findsOneWidget);
     expect(find.text('隐私与免责声明'), findsOneWidget);
   });
 
@@ -243,6 +247,10 @@ void main() {
 
   testWidgets('清除密码、复制开源地址与自定义主题色弹窗校验正常', (tester) async {
     String? copiedText;
+    String? openedUrl;
+    var allowOpenUrl = false;
+    const appInfoChannel = MethodChannel(AppPlatformService.channelName);
+
     tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
       SystemChannels.platform,
       (methodCall) async {
@@ -253,9 +261,32 @@ void main() {
         return null;
       },
     );
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      appInfoChannel,
+      (methodCall) async {
+        if (methodCall.method == 'getAppInfo') {
+          return <String, dynamic>{
+            'appName': 'Shiori 栞',
+            'packageName': 'dev.shiori.shiori',
+            'version': '1.0.0',
+            'buildNumber': '1',
+          };
+        }
+        if (methodCall.method == 'openUrl') {
+          final args = methodCall.arguments as Map<dynamic, dynamic>;
+          openedUrl = args['url'] as String?;
+          return allowOpenUrl;
+        }
+        return null;
+      },
+    );
     addTearDown(() {
       tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
         SystemChannels.platform,
+        null,
+      );
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        appInfoChannel,
         null,
       );
     });
@@ -284,13 +315,39 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('#1E88E5'), findsOneWidget);
 
-    // 点击开源地址复制仓库链接
+    // 点击开源地址（无浏览器时回退复制）或复制图标均可复制新仓库链接
     await tester.scrollUntilVisible(find.text('开源地址'), 300);
+    await tester.ensureVisible(find.text('开源地址'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('开源地址'));
     await tester.pumpAndSettle();
-    expect(copiedText, 'https://github.com/Predidit/Shiori');
+    expect(openedUrl, 'https://github.com/Kuchiki-Touko-Sama/Shiori');
+    expect(copiedText, 'https://github.com/Kuchiki-Touko-Sama/Shiori');
     expect(find.text('已复制 GitHub 仓库地址'), findsOneWidget);
+
+    // 浏览器可用时直接通过原生通道打开 GitHub 仓库
+    openedUrl = null;
+    copiedText = null;
+    allowOpenUrl = true;
+    await tester.tap(find.text('开源地址'));
+    await tester.pumpAndSettle();
+    expect(openedUrl, 'https://github.com/Kuchiki-Touko-Sama/Shiori');
+    expect(copiedText, isNull);
+
+    await tester.tap(find.byTooltip('复制 GitHub 仓库地址'));
+    await tester.pumpAndSettle();
+    expect(copiedText, 'https://github.com/Kuchiki-Touko-Sama/Shiori');
+
+    // 点击「关于 Shiori 栞」进入独立关于详情页
+    await tester.scrollUntilVisible(find.text('关于 Shiori 栞'), -250);
+    await tester.ensureVisible(find.text('关于 Shiori 栞'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('关于 Shiori 栞'));
+    await tester.pumpAndSettle();
+    expect(find.text('版本与更新'), findsOneWidget);
+    await tester.scrollUntilVisible(find.text('致谢与开源许可'), 250);
+    await tester.pumpAndSettle();
+    expect(find.text('致谢与开源许可'), findsOneWidget);
   });
 
   testWidgets('深色 OLED 模式、会话休眠与 2.0x 大字体缩放无溢出', (tester) async {

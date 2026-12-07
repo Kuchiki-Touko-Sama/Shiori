@@ -1,6 +1,11 @@
 # Shiori 栞
 
+[![CI](https://github.com/Kuchiki-Touko-Sama/Shiori/actions/workflows/ci.yml/badge.svg)](https://github.com/Kuchiki-Touko-Sama/Shiori/actions/workflows/ci.yml)
+[![Release](https://github.com/Kuchiki-Touko-Sama/Shiori/actions/workflows/release.yml/badge.svg)](https://github.com/Kuchiki-Touko-Sama/Shiori/actions/workflows/release.yml)
+
 面向**河北大学（HBU）新版 URP 综合教务系统**的第三方 Android 客户端，基于 Flutter 与 Material 3 构建。
+
+仓库地址：[Kuchiki-Touko-Sama/Shiori](https://github.com/Kuchiki-Touko-Sama/Shiori) · [Releases 下载](https://github.com/Kuchiki-Touko-Sama/Shiori/releases) · [问题反馈](https://github.com/Kuchiki-Touko-Sama/Shiori/issues)
 
 软件采用**纯客户端架构**，不设任何后端服务器：所有网络请求仅在你的手机与学校网关/教务系统之间直连发生，账号密码与会话 Cookie 仅加密保存在本地设备中。
 
@@ -102,6 +107,12 @@ flutter build apk --release
 ```
 
 构建产物输出于 `build/app/outputs/flutter-apk/app-release.apk`，R8 混淆映射文件位于 `build/app/outputs/mapping/release/mapping.txt`。如需对 Dart 代码符号一并混淆，可附加 `--obfuscate --split-debug-info=build/app/outputs/symbols`。
+
+### GitHub Actions 自动构建与发布
+项目已配置两套 GitHub Actions 工作流：
+- **持续集成（[.github/workflows/ci.yml](.github/workflows/ci.yml)）**：在推送或 PR 至 `main` 分支时自动执行 `dart analyze --fatal-warnings`、`flutter test --no-pub` 与 `flutter build apk --release`，并上传 CI 构建产物（`app-release.apk`）。
+- **版本发布（[.github/workflows/release.yml](.github/workflows/release.yml)）**：在推送 `v*` 标签（如 `git tag v1.0.1 && git push origin v1.0.1`）或手动触发时自动完成静态分析、测试、Dart 符号混淆与 Release APK 构建，生成 `.sha256` 校验文件并自动发布至 [GitHub Releases](https://github.com/Kuchiki-Touko-Sama/Shiori/releases)（应用内「关于 → 检查更新」直接对接该 Releases）。
+  - 可选签名密钥：若在仓库 Settings → Secrets 中配置 `ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD`，发布流会自动启用正式 Keystore 签名；未配置时自动回退默认签名以保证开箱可用。
 
 ---
 

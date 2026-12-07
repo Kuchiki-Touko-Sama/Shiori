@@ -1,13 +1,12 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:intl/intl.dart';
 import 'package:shiori/core/session/session_manager.dart';
 import 'package:shiori/core/storage/secret_store.dart';
-import 'package:shiori/core/updater/update_checker.dart';
+import 'package:shiori/features/settings/widgets/about_section.dart';
 import 'package:shiori/features/settings/widgets/settings_components.dart';
 import 'package:shiori/features/settings/widgets/theme_settings_section.dart';
 import 'package:shiori/shared/widgets/frosted_app_bar.dart';
@@ -38,7 +37,7 @@ class SettingsPage extends ConsumerWidget {
           const SizedBox(height: 18),
           const ThemeSettingsSection(),
           const SizedBox(height: 18),
-          const _AboutSection(),
+          const AboutSection(),
         ],
       ),
     );
@@ -678,167 +677,6 @@ class _NetworkSettingsCard extends ConsumerWidget {
               ),
             ],
           ),
-        ),
-      ],
-    );
-  }
-}
-
-class _AboutSection extends ConsumerWidget {
-  const _AboutSection();
-
-  static const _repoUrl = 'https://github.com/Predidit/Shiori';
-
-  Future<void> _copyRepoUrl(BuildContext context) async {
-    await Clipboard.setData(const ClipboardData(text: _repoUrl));
-    if (context.mounted) {
-      ScaffoldMessenger.of(context)
-        ..hideCurrentSnackBar()
-        ..showSnackBar(const SnackBar(content: Text('已复制 GitHub 仓库地址')));
-    }
-  }
-
-  Future<void> _checkUpdate(BuildContext context, WidgetRef ref) async {
-    final messenger = ScaffoldMessenger.of(context)
-      ..hideCurrentSnackBar()
-      ..showSnackBar(
-        const SnackBar(
-          content: Text('正在检查 GitHub 最新版本...'),
-          duration: Duration(seconds: 1),
-        ),
-      );
-
-    final info = await ref.read(updateCheckerProvider).check();
-    if (!context.mounted) return;
-
-    if (info.hasUpdate) {
-      await showDialog<void>(
-        context: context,
-        builder: (context) => AlertDialog(
-          scrollable: true,
-          title: Text('发现新版本 v${info.latestVersion}'),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text('当前版本: v${info.currentVersion}'),
-              const SizedBox(height: 8),
-              const Text('更新日志:'),
-              const SizedBox(height: 4),
-              Container(
-                padding: const EdgeInsets.all(8),
-                decoration: BoxDecoration(
-                  color: Theme.of(context).colorScheme.surfaceContainerHighest,
-                  borderRadius: BorderRadius.circular(8),
-                ),
-                child: Text(info.releaseNotes),
-              ),
-            ],
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(context).pop(),
-              child: const Text('稍后'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.of(context).pop(),
-              child: const Text('前往更新'),
-            ),
-          ],
-        ),
-      );
-    } else {
-      messenger
-        ..hideCurrentSnackBar()
-        ..showSnackBar(
-          SnackBar(content: Text('已是最新版本 (v${info.currentVersion})')),
-        );
-    }
-  }
-
-  Future<void> _showDisclaimer(BuildContext context) async {
-    await showDialog<void>(
-      context: context,
-      builder: (context) => AlertDialog(
-        scrollable: true,
-        title: const Text('隐私与免责声明'),
-        content: const Text(
-          'Shiori 是河北大学教务系统的第三方开源客户端，仅供学习交流使用。\n\n'
-          '· 所有数据均来自学校教务系统，且只保存在你的手机本地，开发者不收集、不上传任何数据；\n'
-          '· 登录凭据（如选择保存）经 Android Keystore 加密存储；\n'
-          '· 请勿将本应用用于抢课等高频请求操作，使用产生的一切后果由使用者自行承担。',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(),
-            child: const Text('我知道了'),
-          ),
-        ],
-      ),
-    );
-  }
-
-  @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final scheme = Theme.of(context).colorScheme;
-
-    return SettingsSectionCard(
-      title: '关于',
-      icon: Icons.info_outline_rounded,
-      children: [
-        SettingsItemTile(
-          icon: Icons.info_outline,
-          title: '版本',
-          tapHint: '检查更新',
-          trailing: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-            decoration: BoxDecoration(
-              color: scheme.surfaceContainerHighest,
-              borderRadius: BorderRadius.circular(12),
-            ),
-            child: Text(
-              'v1.0.0+1',
-              style: Theme.of(context).textTheme.labelMedium?.copyWith(
-                color: scheme.onSurfaceVariant,
-                fontWeight: FontWeight.w500,
-              ),
-            ),
-          ),
-          onTap: () => _checkUpdate(context, ref),
-        ),
-        const SettingsTileDivider(),
-        SettingsItemTile(
-          icon: Icons.system_update_alt_rounded,
-          title: '检查更新',
-          subtitle: '通过 GitHub Releases 获取最新版',
-          trailing: Icon(
-            Icons.chevron_right_rounded,
-            color: scheme.onSurfaceVariant,
-          ),
-          onTap: () => _checkUpdate(context, ref),
-        ),
-        const SettingsTileDivider(),
-        SettingsItemTile(
-          icon: Icons.code_rounded,
-          title: '开源地址',
-          subtitle: 'GitHub 仓库（Predidit/Shiori）',
-          tapHint: '复制 GitHub 仓库地址',
-          trailing: Icon(
-            Icons.content_copy_rounded,
-            size: 18,
-            color: scheme.onSurfaceVariant,
-          ),
-          onTap: () => _copyRepoUrl(context),
-        ),
-        const SettingsTileDivider(),
-        SettingsItemTile(
-          icon: Icons.privacy_tip_outlined,
-          title: '隐私与免责声明',
-          trailing: Icon(
-            Icons.chevron_right_rounded,
-            color: scheme.onSurfaceVariant,
-          ),
-          onTap: () => _showDisclaimer(context),
         ),
       ],
     );
