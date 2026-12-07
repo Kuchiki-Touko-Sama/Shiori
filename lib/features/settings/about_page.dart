@@ -5,7 +5,7 @@ import 'package:shiori/features/settings/widgets/about_actions.dart';
 import 'package:shiori/features/settings/widgets/settings_components.dart';
 import 'package:shiori/shared/widgets/frosted_app_bar.dart';
 
-/// 独立的「关于 Shiori 栞」详情页：应用名片、更新、开源链接、核心特性、致谢与许可声明。
+/// 独立的「关于 Shiori 栞」详情页：应用名片、更新、开源链接、致谢与许可声明。
 class AboutPage extends ConsumerWidget {
   const AboutPage({super.key});
 
@@ -158,36 +158,6 @@ class AboutPage extends ConsumerWidget {
             ],
           ),
           const SizedBox(height: 18),
-          const SettingsSectionCard(
-            title: '核心特性',
-            icon: Icons.auto_awesome_outlined,
-            children: [
-              SettingsItemTile(
-                icon: Icons.vpn_lock_outlined,
-                title: '双模式教务接入',
-                subtitle: '支持校外 WebVPN（AES-128-CFB 网关改写）与校园网直连一键切换',
-              ),
-              SettingsTileDivider(),
-              SettingsItemTile(
-                icon: Icons.calendar_month_outlined,
-                title: '周课表与日历导出',
-                subtitle: '自动锚定当前教学周，支持导出标准 .ics（RFC 5545）日历事件',
-              ),
-              SettingsTileDivider(),
-              SettingsItemTile(
-                icon: Icons.calculate_outlined,
-                title: '多制式 GPA 核算',
-                subtitle: '默认内置河北大学官方 5.0 制，支持标准 4.0 / 北大 4.0 / WES 4.0 对比',
-              ),
-              SettingsTileDivider(),
-              SettingsItemTile(
-                icon: Icons.shield_outlined,
-                title: '本地离线缓存与凭据加密',
-                subtitle: '无任何自建后端，课表成绩本地持久化缓存，密码经 Android Keystore 加密',
-              ),
-            ],
-          ),
-          const SizedBox(height: 18),
           SettingsSectionCard(
             title: '致谢与开源许可',
             icon: Icons.favorite_outline_rounded,
@@ -263,16 +233,32 @@ class _AppIdentityCard extends StatelessWidget {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Container(
-                  width: 52,
-                  height: 52,
+                  width: 56,
+                  height: 56,
                   decoration: BoxDecoration(
-                    color: scheme.primaryContainer,
                     borderRadius: BorderRadius.circular(14),
+                    border: Border.all(
+                      color: scheme.outlineVariant.withValues(alpha: 0.45),
+                      width: 0.8,
+                    ),
                   ),
-                  child: Icon(
-                    Icons.bookmarks_rounded,
-                    size: 28,
-                    color: scheme.onPrimaryContainer,
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(13.2),
+                    child: Image.asset(
+                      'assets/images/app_icon.png',
+                      width: 56,
+                      height: 56,
+                      fit: BoxFit.cover,
+                      semanticLabel: '${packageInfo.appName} 应用图标',
+                      errorBuilder: (context, error, stackTrace) => ColoredBox(
+                        color: scheme.primaryContainer,
+                        child: Icon(
+                          Icons.bookmarks_rounded,
+                          size: 28,
+                          color: scheme.onPrimaryContainer,
+                        ),
+                      ),
+                    ),
                   ),
                 ),
                 const SizedBox(width: 14),

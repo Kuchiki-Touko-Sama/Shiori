@@ -151,6 +151,8 @@ void main() {
       );
 
       expect(find.text('Shiori 栞'), findsOneWidget);
+      expect(find.byType(Image), findsOneWidget);
+      expect(find.text('核心特性'), findsNothing);
       expect(find.text('v1.0.0+1'), findsWidgets);
       expect(find.text('纯客户端 · 本地直连'), findsOneWidget);
 
