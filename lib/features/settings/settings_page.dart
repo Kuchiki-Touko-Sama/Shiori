@@ -111,6 +111,15 @@ class _AccountCard extends ConsumerWidget {
     padding: const EdgeInsets.symmetric(horizontal: 16),
   );
 
+  String _resolvedDisplayTitle({required String fallback}) {
+    final name = session.displayName?.trim();
+    final sid = session.studentId?.trim();
+    if (name != null && name.isNotEmpty && name != sid) {
+      return name;
+    }
+    return fallback;
+  }
+
   Future<void> _confirmLogout(BuildContext context, WidgetRef ref) async {
     final action = await showDialog<String>(
       context: context,
@@ -233,7 +242,10 @@ class _AccountCard extends ConsumerWidget {
         body: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text(session.username ?? '正在核验教务会话', style: titleStyle),
+            Text(
+              _resolvedDisplayTitle(fallback: '正在核验教务会话'),
+              style: titleStyle,
+            ),
             const SizedBox(height: 2),
             Text(
               '正在实时探测教务系统登录状态...',
@@ -263,7 +275,7 @@ class _AccountCard extends ConsumerWidget {
         body: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text(session.username ?? '已登录', style: titleStyle),
+            Text(_resolvedDisplayTitle(fallback: '河大学子'), style: titleStyle),
             if (hasStudentId) ...[
               const SizedBox(height: 2),
               Text(
@@ -341,7 +353,10 @@ class _AccountCard extends ConsumerWidget {
                           spacing: 8,
                           runSpacing: 4,
                           children: [
-                            Text(session.username ?? '河大学子', style: titleStyle),
+                            Text(
+                              _resolvedDisplayTitle(fallback: '河大学子'),
+                              style: titleStyle,
+                            ),
                             _AccountStatusBadge(
                               label: '离线缓存',
                               backgroundColor: scheme.secondaryContainer,
@@ -420,7 +435,10 @@ class _AccountCard extends ConsumerWidget {
                           spacing: 8,
                           runSpacing: 4,
                           children: [
-                            Text(session.username ?? '用户', style: titleStyle),
+                            Text(
+                              _resolvedDisplayTitle(fallback: '河大学子'),
+                              style: titleStyle,
+                            ),
                             _AccountStatusBadge(
                               label: '会话休眠',
                               backgroundColor: scheme.errorContainer,

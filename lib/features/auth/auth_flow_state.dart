@@ -47,18 +47,20 @@ enum LoginEntryMode {
 class HbuAuthDomScripts {
   const HbuAuthDomScripts._();
 
-  static final Uri webVpnLoginCallbackUri =
-      Uri.parse('https://v.hbu.cn/login?cas_login=true');
+  static final Uri webVpnLoginCallbackUri = Uri.parse(
+    'https://v.hbu.cn/login?cas_login=true',
+  );
   static final Uri webVpnGateUri = Uri.parse('https://v.hbu.cn/login');
-  static final Uri eportalEntryUri =
-      Uri.parse('https://eportal.hbu.edu.cn/#/index56');
+  static final Uri eportalEntryUri = Uri.parse(
+    'https://eportal.hbu.edu.cn/#/index56',
+  );
   static final Uri urpDefaultHomeUri = Uri.parse('https://zhjw.hbu.cn/index');
 
   /// 方案一推荐入口：走公网 `cas.hbu.edu.cn` 直接为 WebVPN 签票。
   static Uri buildPublicCasForWebVpnUri() => Uri.parse(
-        'https://cas.hbu.edu.cn/lyuapServer/login'
-        '?service=${Uri.encodeComponent(webVpnLoginCallbackUri.toString())}',
-      );
+    'https://cas.hbu.edu.cn/lyuapServer/login'
+    '?service=${Uri.encodeComponent(webVpnLoginCallbackUri.toString())}',
+  );
 
   /// 构造经 WebVPN 代理访问 URP 首页的目标地址。
   static Uri buildWebVpnUrpHomeUri() =>
@@ -115,6 +117,10 @@ class HbuAuthDomScripts {
     (function() {
       var title = document.title || '';
       var body = document.body ? (document.body.innerText || '') : '';
+      var userInfo = document.querySelector('.user-info');
+      if (userInfo && userInfo.textContent) {
+        body = body + '\n' + userInfo.textContent;
+      }
       var userInput = document.querySelector('#userName, input[name="username"], #user_name');
       var pwdInput = document.querySelector('#password, input[type="password"]');
       var smsInput = document.querySelector('#smsCode, input[name="smsCode"]');
@@ -256,14 +262,14 @@ class AuthPageAnalysis {
 class HbuAuthClassifier {
   const HbuAuthClassifier._();
 
-  static final RegExp _urpWelcomeRegex =
-      RegExp(r'欢迎您[，,:：\s]*([^\s\n\r<,，!！]+)');
-  static final RegExp _portalStudentIdRegex =
-      RegExp(r'学号[：:\s]*(\d{6,16})');
-  static final RegExp _portalNameRegex =
-      RegExp(r'姓名[：:\s]*([^\s\n\r<,，!！]+)');
-  static final RegExp _portalGreetingRegex =
-      RegExp(r'(?:早上好|上午好|中午好|下午好|晚上好)[，,\s]*([^\s\n\r<,，!！]+)');
+  static final RegExp _urpWelcomeRegex = RegExp(
+    r'欢迎您[，,:：\s]*([^\s\n\r<,，!！]+)',
+  );
+  static final RegExp _portalStudentIdRegex = RegExp(r'学号[：:\s]*(\d{6,16})');
+  static final RegExp _portalNameRegex = RegExp(r'姓名[：:\s]*([^\s\n\r<,，!！]+)');
+  static final RegExp _portalGreetingRegex = RegExp(
+    r'(?:早上好|上午好|中午好|下午好|晚上好)[，,\s]*([^\s\n\r<,，!！]+)',
+  );
 
   /// 根据当前页面 URL 与轻量 DOM 特征判定所在登录阶段。
   static AuthPageAnalysis classify({
@@ -305,14 +311,17 @@ class HbuAuthClassifier {
 
     // 1. WebVPN 非代理网关页（https://v.hbu.cn/login vs 已登录门户首页 https://v.hbu.cn/）
     if (host == WebVpnUrlRewriter.hbuWebVpnHost && !isWebVpnProxied) {
-      final isLoginGatePath = path == '/login' ||
+      final isLoginGatePath =
+          path == '/login' ||
           path.startsWith('/login/') ||
           path.startsWith('/users/sign_in');
-      final hasLoginControls = hasWebVpnCasButton ||
+      final hasLoginControls =
+          hasWebVpnCasButton ||
           hasPasswordInput ||
           bodyText.contains('CAS统一认证') ||
           bodyText.contains('CAS登录业务系统');
-      final hasGateNotice = bodyText.contains('WEBVPN资源访问系统') ||
+      final hasGateNotice =
+          bodyText.contains('WEBVPN资源访问系统') ||
           HbuAuthDomScripts.hasWebVpnIpOrKickNotice(bodyText);
 
       if (isLoginGatePath || hasLoginControls || hasGateNotice) {
@@ -336,7 +345,8 @@ class HbuAuthClassifier {
         effectiveHost.contains('sso.hbu.cn') ||
         effectivePath.contains('/lyuapserver/') ||
         effectivePath.contains('loginagain')) {
-      final isSmsMfa = (hasVisibleSmsInput && !hasPasswordInput) ||
+      final isSmsMfa =
+          (hasVisibleSmsInput && !hasPasswordInput) ||
           effectivePath.contains('loginagain') ||
           HbuAuthDomScripts.hasCasTwoVerifyNotice(bodyText) ||
           bodyText.contains('短信验证码') ||
@@ -361,7 +371,8 @@ class HbuAuthClassifier {
         pageTitle.contains('融合门户') ||
         bodyText.contains('融合门户')) {
       final studentId = _portalStudentIdRegex.firstMatch(bodyText)?.group(1);
-      final displayName = _portalNameRegex.firstMatch(bodyText)?.group(1) ??
+      final displayName =
+          _portalNameRegex.firstMatch(bodyText)?.group(1) ??
           _portalGreetingRegex.firstMatch(bodyText)?.group(1);
 
       return AuthPageAnalysis(
@@ -377,13 +388,16 @@ class HbuAuthClassifier {
     }
 
     // 4. URP 教务系统（zhjw.hbu.cn 或 jwxt.hbu.edu.cn 且已非登录页）
-    final isUrpHost = effectiveHost.contains('zhjw.hbu.cn') ||
+    final isUrpHost =
+        effectiveHost.contains('zhjw.hbu.cn') ||
         effectiveHost.contains('jwxt.hbu.edu.cn');
-    final isUrpLoginPath = effectivePath == '/login' ||
+    final isUrpLoginPath =
+        effectivePath == '/login' ||
         effectivePath.endsWith('/login.jsp') ||
         effectivePath.endsWith('/loginaction.do');
 
-    final looksLikeUrp = !bodyText.contains('统一身份认证') &&
+    final looksLikeUrp =
+        !bodyText.contains('统一身份认证') &&
         !bodyText.contains('WEBVPN资源访问系统') &&
         (pageTitle.contains('URP') ||
             bodyText.contains('URP高校教务管理系统') ||

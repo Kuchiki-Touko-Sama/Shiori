@@ -110,7 +110,7 @@ class ThemeSettingsSection extends ConsumerWidget {
         ),
         const SettingsTileDivider(),
         SettingsSwitchTile(
-          icon: Icons.color_lens_outlined,
+          icon: Icons.colorize_outlined,
           title: 'Material You 动态取色',
           subtitle: '跟随系统壁纸配色（Android 12+）',
           value: settings.useDynamicColor,

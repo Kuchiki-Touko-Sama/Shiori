@@ -90,8 +90,27 @@ class DioSessionVerifier implements SessionVerifier {
 
   final Ref ref;
 
-  static final RegExp _welcomePattern =
-      RegExp(r'欢迎您[，,:：\s]*([^\s\n\r<,，!！]+)');
+  static final RegExp _welcomePattern = RegExp(
+    r'欢迎您[，,:：\s]*([^\s\n\r<,，!！]+)',
+  );
+  static final RegExp _scriptOrStylePattern = RegExp(
+    r'<(script|style)\b[^>]*>[\s\S]*?</\1>',
+    caseSensitive: false,
+  );
+  static final RegExp _htmlTagPattern = RegExp('<[^>]*>');
+
+  /// 从 URP 首页原始 HTML 中提取学生姓名（兼容 `<small>欢迎您，</small>\n姓名` 与 `&nbsp;` 等格式）。
+  static String? extractDisplayName(String html) {
+    final normalized = html
+        .replaceAll(_scriptOrStylePattern, ' ')
+        .replaceAll(_htmlTagPattern, ' ')
+        .replaceAll(RegExp('&nbsp;', caseSensitive: false), ' ');
+    final match = _welcomePattern.firstMatch(normalized)?.group(1)?.trim();
+    if (match != null && match.isNotEmpty) {
+      return match;
+    }
+    return null;
+  }
 
   @override
   Future<SessionProbeResult> verifyAndRefresh({
@@ -130,15 +149,14 @@ class DioSessionVerifier implements SessionVerifier {
         }
 
         if (_looksLikeUrpHome(response.realUri, text)) {
-          final match = _welcomePattern.firstMatch(text);
-          final name = match?.group(1)?.trim();
+          final name = extractDisplayName(text);
           final detectedWeek = SemesterWeekHelper.extractTeachingWeek(text);
           if (detectedWeek != null) {
             HbuUrpGateway.setDetectedCurrentWeek(detectedWeek);
           }
           return SessionProbeResult(
             outcome: SessionProbeOutcome.valid,
-            displayName: (name != null && name.isNotEmpty) ? name : null,
+            displayName: name,
             currentWeek: detectedWeek,
           );
         }
@@ -268,13 +286,15 @@ class SessionState {
       studentId: clearStudentId ? null : (studentId ?? this.studentId),
       displayName: clearDisplayName ? null : (displayName ?? this.displayName),
       networkMode: networkMode ?? this.networkMode,
-      lastLoginTime:
-          clearLoginTime ? null : (lastLoginTime ?? this.lastLoginTime),
+      lastLoginTime: clearLoginTime
+          ? null
+          : (lastLoginTime ?? this.lastLoginTime),
       lastVerifiedTime: clearVerifiedTime
           ? null
           : (lastVerifiedTime ?? this.lastVerifiedTime),
-      errorMessage:
-          clearErrorMessage ? null : (errorMessage ?? this.errorMessage),
+      errorMessage: clearErrorMessage
+          ? null
+          : (errorMessage ?? this.errorMessage),
       lastRenewFailureReason: clearRenewFailureReason
           ? null
           : (lastRenewFailureReason ?? this.lastRenewFailureReason),
@@ -310,11 +330,13 @@ class SessionController extends Notifier<SessionState> {
     final lastLoginRaw = prefs.getString(_kKeyLastLogin);
     return SessionState(
       studentId: prefs.getString(_kKeyStudentId),
-      displayName: prefs.getString(_kKeyDisplayName) ??
+      displayName:
+          prefs.getString(_kKeyDisplayName) ??
           prefs.getString(_kKeyLegacyUsername),
       networkMode: networkMode,
-      lastLoginTime:
-          lastLoginRaw != null ? DateTime.tryParse(lastLoginRaw) : null,
+      lastLoginTime: lastLoginRaw != null
+          ? DateTime.tryParse(lastLoginRaw)
+          : null,
     );
   }
 
@@ -324,16 +346,19 @@ class SessionController extends Notifier<SessionState> {
     final prefs = ref.read(sharedPreferencesProvider);
     final secretStore = ref.read(secretStoreProvider);
 
-    final savedStudentId = prefs.getString(_kKeyStudentId) ??
-        await secretStore.readUsername();
+    final savedStudentId =
+        prefs.getString(_kKeyStudentId) ?? await secretStore.readUsername();
     if (!ref.mounted) return;
     final savedDisplayName =
-        prefs.getString(_kKeyDisplayName) ?? prefs.getString(_kKeyLegacyUsername);
-    final hadSession = (prefs.getBool(_kKeyHadSession) ?? false) ||
+        prefs.getString(_kKeyDisplayName) ??
+        prefs.getString(_kKeyLegacyUsername);
+    final hadSession =
+        (prefs.getBool(_kKeyHadSession) ?? false) ||
         (prefs.getBool(_kKeyLegacyIsAuth) ?? false);
     final lastLoginRaw = prefs.getString(_kKeyLastLogin);
-    final lastLogin =
-        lastLoginRaw != null ? DateTime.tryParse(lastLoginRaw) : null;
+    final lastLogin = lastLoginRaw != null
+        ? DateTime.tryParse(lastLoginRaw)
+        : null;
 
     final modeStr = prefs.getString(_kKeyNetworkMode);
     final networkMode = modeStr == NetworkMode.direct.name
@@ -400,8 +425,7 @@ class SessionController extends Notifier<SessionState> {
         state = state.copyWith(
           status: hadSession ? AuthStatus.expired : AuthStatus.unauthenticated,
           errorMessage: hadSession ? renewResult.message : null,
-          lastRenewFailureReason:
-              hadSession ? renewResult.failureReason : null,
+          lastRenewFailureReason: hadSession ? renewResult.failureReason : null,
         );
     }
   }
@@ -414,8 +438,16 @@ class SessionController extends Notifier<SessionState> {
     NetworkMode? networkMode,
   }) async {
     if (!ref.mounted) return;
-    final resolvedName = probe.displayName ?? savedDisplayName ?? state.displayName;
     final resolvedId = probe.studentId ?? savedStudentId ?? state.studentId;
+    final sanitizedSaved =
+        (savedDisplayName != null && savedDisplayName.trim() != resolvedId)
+        ? savedDisplayName
+        : null;
+    final sanitizedState =
+        (state.displayName != null && state.displayName!.trim() != resolvedId)
+        ? state.displayName
+        : null;
+    final resolvedName = probe.displayName ?? sanitizedSaved ?? sanitizedState;
     if (probe.currentWeek != null) {
       SemesterWeekHelper.saveObservedWeek(prefs, probe.currentWeek!);
     }
@@ -551,8 +583,9 @@ class SessionController extends Notifier<SessionState> {
     }
 
     final verifier = ref.read(sessionVerifierProvider);
-    final probe =
-        await verifier.verifyAndRefresh(networkMode: state.networkMode);
+    final probe = await verifier.verifyAndRefresh(
+      networkMode: state.networkMode,
+    );
     if (!ref.mounted) return;
 
     switch (probe.outcome) {
@@ -566,8 +599,9 @@ class SessionController extends Notifier<SessionState> {
           errorMessage: probe.message,
         );
       case SessionProbeOutcome.expired:
-        final renewResult =
-            await _executeSilentRenew(networkMode: state.networkMode);
+        final renewResult = await _executeSilentRenew(
+          networkMode: state.networkMode,
+        );
         if (!ref.mounted) return;
         if (renewResult.outcome == SilentRenewOutcome.renewed) {
           return;
@@ -637,14 +671,14 @@ class SessionController extends Notifier<SessionState> {
     final resolvedTime = loginTime ?? DateTime.now();
     final effectiveStudentId =
         (studentId != null && studentId.trim().isNotEmpty)
-            ? studentId.trim()
-            : state.studentId;
+        ? studentId.trim()
+        : state.studentId;
     final effectiveDisplayName =
         (displayName != null && displayName.trim().isNotEmpty)
-            ? displayName.trim()
-            : ((username != null && username.trim().isNotEmpty)
-                ? username.trim()
-                : state.displayName);
+        ? displayName.trim()
+        : ((username != null && username.trim().isNotEmpty)
+              ? username.trim()
+              : state.displayName);
     final effectiveMode = networkMode ?? state.networkMode;
 
     await prefs.setBool(_kKeyHadSession, true);
@@ -675,10 +709,7 @@ class SessionController extends Notifier<SessionState> {
   }
 
   /// 标记会话已过期。
-  void markExpired({
-    String? message,
-    SilentRenewFailureReason? failureReason,
-  }) {
+  void markExpired({String? message, SilentRenewFailureReason? failureReason}) {
     if (state.status == AuthStatus.authenticated ||
         state.status == AuthStatus.offlineCached) {
       final prefs = ref.read(sharedPreferencesProvider);
@@ -748,6 +779,4 @@ class SessionController extends Notifier<SessionState> {
 
 /// 会话控制器 Provider。
 final sessionControllerProvider =
-    NotifierProvider<SessionController, SessionState>(
-  SessionController.new,
-);
+    NotifierProvider<SessionController, SessionState>(SessionController.new);

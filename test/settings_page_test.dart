@@ -208,6 +208,40 @@ void main() {
     expect(find.text('问题反馈'), findsOneWidget);
     expect(find.text('第三方开源许可'), findsOneWidget);
     expect(find.text('隐私与免责声明'), findsOneWidget);
+
+    // 验证 Material You 动态取色使用取色器图标
+    await tester.scrollUntilVisible(find.text('Material You 动态取色'), -250);
+    await tester.pumpAndSettle();
+    expect(find.byIcon(Icons.colorize_outlined), findsOneWidget);
+  });
+
+  test('DioSessionVerifier.extractDisplayName 支持解析含 HTML 标签包裹的 URP 欢迎姓名', () {
+    const aceHtml = '''
+      <span class="user-info">
+        <small>欢迎您，</small>
+        赵睿哲
+      </span>
+    ''';
+    expect(DioSessionVerifier.extractDisplayName(aceHtml), '赵睿哲');
+    expect(
+      DioSessionVerifier.extractDisplayName('欢迎您：&nbsp;<span>张三</span>'),
+      '张三',
+    );
+  });
+
+  testWidgets('缺少真实姓名或姓名误存为学号时，账号标题不重复显示学号', (tester) async {
+    await pumpSettingsPage(
+      tester,
+      overrideSessionState: const SessionState(
+        status: AuthStatus.authenticated,
+        studentId: '20231806007',
+        displayName: '20231806007',
+      ),
+    );
+
+    expect(find.text('河大学子'), findsOneWidget);
+    expect(find.text('学号 20231806007'), findsOneWidget);
+    expect(find.text('20231806007'), findsNothing);
   });
 
   testWidgets('会话休眠状态下姓名不换行、详情字号统一、重连与重登按钮样式协调', (tester) async {
@@ -382,6 +416,9 @@ void main() {
       ]) {
         await pumpSettingsPage(
           tester,
+          // 使用 860dp 高度保证滚到底部时「关于」板块整体留足顶部安全边距，
+          // 避免标题恰好落在 ListView 顶部裁切边导致像素对比度采样失真。
+          surfaceSize: const Size(360, 860),
           brightness: scenario.$1,
           oledDark: scenario.$2,
           overrideSessionState: scenario.$3 == SessionProbeOutcome.expired

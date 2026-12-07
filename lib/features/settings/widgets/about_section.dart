@@ -33,7 +33,7 @@ class AboutSection extends ConsumerWidget {
         SettingsItemTile(
           icon: Icons.bookmarks_outlined,
           title: '关于 ${packageInfo.appName}',
-          subtitle: '查看应用简介、核心特性与致谢项目',
+          subtitle: '查看项目简介与致谢',
           trailing: Icon(
             Icons.chevron_right_rounded,
             color: scheme.onSurfaceVariant,
@@ -65,7 +65,7 @@ class AboutSection extends ConsumerWidget {
         SettingsItemTile(
           icon: Icons.system_update_alt_rounded,
           title: '检查更新',
-          subtitle: '通过 GitHub Releases 获取最新版',
+          subtitle: '检查 GitHub 最新版',
           trailing: Icon(
             Icons.chevron_right_rounded,
             color: scheme.onSurfaceVariant,
@@ -76,7 +76,7 @@ class AboutSection extends ConsumerWidget {
         SettingsItemTile(
           icon: Icons.code_rounded,
           title: '开源地址',
-          subtitle: 'GitHub 仓库（${ShioriMetadata.repoSlug}）',
+          subtitle: ShioriMetadata.repoSlug,
           tapHint: '打开 GitHub 仓库',
           trailing: IconButton(
             icon: Icon(
@@ -102,7 +102,7 @@ class AboutSection extends ConsumerWidget {
         SettingsItemTile(
           icon: Icons.bug_report_outlined,
           title: '问题反馈',
-          subtitle: '前往 GitHub Issues 提交 Bug 或建议',
+          subtitle: '提交 Bug 或建议',
           trailing: Icon(
             Icons.open_in_new_rounded,
             size: 18,
@@ -119,7 +119,7 @@ class AboutSection extends ConsumerWidget {
         SettingsItemTile(
           icon: Icons.description_outlined,
           title: '第三方开源许可',
-          subtitle: '查看依赖组件许可证信息',
+          subtitle: '查看开源组件许可',
           trailing: Icon(
             Icons.chevron_right_rounded,
             color: scheme.onSurfaceVariant,
